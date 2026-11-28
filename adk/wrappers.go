@@ -1256,9 +1256,7 @@ func typedToolEnhancedInvokeEvent[M MessageType](callID, toolName, toolMsgID str
 	var zero M
 	switch any(zero).(type) {
 	case *schema.Message:
-		msg := schema.ToolMessage("", callID, schema.WithToolName(toolName))
-		var err error
-		msg.UserInputMultiContent, err = result.ToMessageInputParts()
+		msg, err := toolResultMessage(result, callID, toolName)
 		if err != nil {
 			return nil, err
 		}
@@ -1275,6 +1273,38 @@ func typedToolEnhancedInvokeEvent[M MessageType](callID, toolName, toolMsgID str
 	}
 }
 
+// toolResultMessage builds the tool-role message for a result. Content and UserInputMultiContent are exclusive:
+// go-openai rejects a ChatCompletionMessage holding both Content and MultiContent, and the OpenAI adapter builds
+// MultiContent from UserInputMultiContent. A result whose parts are all text therefore travels as Content only, which
+// is also what an adapter that serialises a tool message as a plain string needs; a result with any non-text part
+// travels as parts only.
+func toolResultMessage(result *schema.ToolResult, callID, toolName string) (*schema.Message, error) {
+	msg := schema.ToolMessage("", callID, schema.WithToolName(toolName))
+	if result == nil || len(result.Parts) == 0 {
+		return msg, nil
+	}
+	if text, ok := allTextToolResult(result); ok {
+		msg.Content = text
+		return msg, nil
+	}
+	parts, err := result.ToMessageInputParts()
+	if err != nil {
+		return nil, err
+	}
+	msg.UserInputMultiContent = parts
+	return msg, nil
+}
+
+// allTextToolResult reports whether every part of the result is text, and returns the text parts joined by newlines.
+func allTextToolResult(result *schema.ToolResult) (string, bool) {
+	for _, part := range result.Parts {
+		if part.Type != schema.ToolPartTypeText {
+			return "", false
+		}
+	}
+	return result.TextContent(), true
+}
+
 // typedToolEnhancedStreamEvent constructs the tool result event for the enhanced stream path.
 // For *schema.Message it builds multimodal tool messages; for *schema.AgenticMessage it
 // converts each chunk's multimodal parts into FunctionToolResultBlocks.
@@ -1284,6 +1314,10 @@ func typedToolEnhancedStreamEvent[M MessageType](callID, toolName, toolMsgID str
 	case *schema.Message:
 		first := true
 		cvt := func(in *schema.ToolResult) (Message, error) {
+			// Every chunk keeps Content empty and travels as parts only. A chunk cannot know whether a later chunk
+			// carries a non-text part, and the chunks are concatenated into one message: filling Content for the
+			// text-only chunks would leave that message holding both Content and UserInputMultiContent, which
+			// go-openai rejects.
 			msg := schema.ToolMessage("", callID, schema.WithToolName(toolName))
 			var cvtErr error
 			msg.UserInputMultiContent, cvtErr = in.ToMessageInputParts()
