@@ -19,6 +19,7 @@ package skill
 import (
 	"context"
 	"fmt"
+	vpath "path"
 	"path/filepath"
 	"strings"
 
@@ -105,9 +106,11 @@ func (b *filesystemBackend) list(ctx context.Context) ([]Skill, error) {
 	}
 
 	for _, entry := range entries {
-		filePath := entry.Path
-		if !filepath.IsAbs(filePath) {
-			filePath = filepath.Join(b.baseDir, filePath)
+		// Backend paths are slash-separated virtual paths; filepath.IsAbs does not recognise a rooted "/..." path on
+		// Windows, and filepath.Join would return backslashes, so a portable path is joined with vpath.
+		filePath := filepath.ToSlash(entry.Path)
+		if !filepath.IsAbs(filePath) && !strings.HasPrefix(filePath, "/") {
+			filePath = vpath.Join(filepath.ToSlash(b.baseDir), filePath)
 		}
 		skill, loadErr := b.loadSkillFromFile(ctx, filePath)
 		if loadErr != nil {
@@ -140,7 +143,8 @@ func (b *filesystemBackend) loadSkillFromFile(ctx context.Context, path string) 
 		return Skill{}, fmt.Errorf("failed to unmarshal frontmatter: %w", err)
 	}
 
-	absDir := filepath.Dir(path)
+	// BaseDirectory is handed to the model and must stay portable, so it is derived with slash semantics.
+	absDir := vpath.Dir(filepath.ToSlash(path))
 
 	return Skill{
 		FrontMatter:   fm,
