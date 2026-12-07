@@ -1326,12 +1326,16 @@ func TestRunnerRejectsInvalidSessionEvents(t *testing.T) {
 			event: &SessionEvent[Message]{EventID: "assigned", Kind: SessionEventMessageUpdated, MessageUpdated: conflictingUpdate},
 		},
 		{
-			name: "nil replacement slice in draft", wantErr: "messages_replaced must contain at least one message",
+			name: "replacement kind without a list", wantErr: "exactly one active payload",
+			event: &SessionEvent[Message]{Kind: SessionEventMessagesReplaced},
+		},
+		{
+			name: "nil replacement slice in draft", wantErr: "messages_replaced requires a non-nil message list",
 			event: &SessionEvent[Message]{MessagesReplaced: &nilMessages},
 		},
 		{
-			name: "empty replacement slice in identified event", wantErr: "messages_replaced must contain at least one message",
-			event: &SessionEvent[Message]{EventID: "assigned", Kind: SessionEventMessagesReplaced, MessagesReplaced: &[]Message{}},
+			name: "nil replacement slice in identified event", wantErr: "messages_replaced requires a non-nil message list",
+			event: &SessionEvent[Message]{EventID: "assigned", Kind: SessionEventMessagesReplaced, MessagesReplaced: &nilMessages},
 		},
 		{
 			name: "foreign mismatch", owner: "child", wantErr: "does not match payload",

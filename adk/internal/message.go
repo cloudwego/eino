@@ -30,14 +30,13 @@ const EinoMsgIDKey = "_eino_msg_id"
 
 const messageExtraKeySystemReminder = "_eino_adk_system_reminder"
 
-// ValidateMessageReplacement checks new event payloads before serialization.
-// Older events with an explicit empty list remain valid replay boundaries.
+// ValidateMessageReplacement requires an explicit list for a replacement, including a clear.
 func ValidateMessageReplacement[M any](messages *[]M, replacementKind bool) error {
 	if messages == nil && !replacementKind {
 		return nil
 	}
-	if messages == nil || len(*messages) == 0 {
-		return errors.New("messages_replaced must contain at least one message")
+	if messages == nil || *messages == nil {
+		return errors.New("messages_replaced requires a non-nil message list")
 	}
 	return nil
 }

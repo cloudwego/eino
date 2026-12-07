@@ -2206,6 +2206,26 @@ func TestApplySessionEvent(t *testing.T) {
 		assert.Equal(t, "new1", msgs[0].Content)
 	})
 
+	var nilMessages []Message
+	for name, list := range map[string]*[]Message{
+		"missing list": nil, "nil slice": &nilMessages, "empty slice": &[]Message{},
+	} {
+		t.Run("stored replacement clears history/"+name, func(t *testing.T) {
+			msgs := []Message{makeMsg("old")}
+			err := applySessionEvent(&msgs, &SessionEvent[Message]{Kind: SessionEventMessagesReplaced, MessagesReplaced: list})
+			require.NoError(t, err)
+			require.Empty(t, msgs)
+		})
+	}
+
+	t.Run("stored replacement kind with a different payload", func(t *testing.T) {
+		old := makeMsg("old")
+		msgs := []Message{old}
+		err := applySessionEvent(&msgs, &SessionEvent[Message]{Kind: SessionEventMessagesReplaced, Message: makeMsg("conflict")})
+		require.ErrorContains(t, err, "does not match payload")
+		require.Equal(t, []Message{old}, msgs)
+	})
+
 	t.Run("MessageUpdated replaces in place", func(t *testing.T) {
 		target := makeMsg("orig")
 		msgs := []*schema.Message{makeMsg("a"), target, makeMsg("b")}

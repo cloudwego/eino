@@ -23,6 +23,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
 )
@@ -46,7 +48,7 @@ func runConformanceTests[M adk.MessageType](t *testing.T, factory func(testing.T
 	t.Run("AppendEvents rejects non-replay duplicate EventID", func(t *testing.T) { testRejectDuplicateEventID(t, factory, makeMessage) })
 	t.Run("AppendEvents rejects duplicate EventID within same batch", func(t *testing.T) { testRejectDuplicateEventIDWithinBatch(t, factory, makeMessage) })
 	t.Run("AppendEvents rejects empty EventID with ErrInvalidEventID", func(t *testing.T) { testRejectEmptyEventID(t, factory, makeMessage) })
-	t.Run("AppendEvents rejects empty message replacements", func(t *testing.T) { testRejectEmptyMessageReplacements(t, factory, makeMessage) })
+	t.Run("AppendEvents requires explicit message replacements", func(t *testing.T) { testExplicitMessageReplacements(t, factory, makeMessage) })
 	t.Run("After resumes by EventID forward", func(t *testing.T) { testAfterForward(t, factory, makeMessage) })
 	t.Run("After resumes by EventID reverse", func(t *testing.T) { testAfterReverse(t, factory, makeMessage) })
 	t.Run("Unknown After returns ErrEventIDOutOfRange", func(t *testing.T) { testUnknownAfter(t, factory, makeMessage) })
@@ -98,9 +100,9 @@ func testAppendAndForwardLoad[M adk.MessageType](t *testing.T, factory func(test
 	requireEventsEqual(t, []*adk.SessionEvent[M]{first, second, third}, res.Events)
 }
 
-func testRejectEmptyMessageReplacements[M adk.MessageType](t *testing.T, factory func(testing.TB) adk.SessionEventStore[M], makeMessage func(string) M) {
+func testExplicitMessageReplacements[M adk.MessageType](t *testing.T, factory func(testing.TB) adk.SessionEventStore[M], makeMessage func(string) M) {
 	var nilMessages []M
-	for name, messages := range map[string]*[]M{"missing payload": nil, "nil slice": &nilMessages, "empty slice": &[]M{}} {
+	for name, messages := range map[string]*[]M{"missing payload": nil, "nil slice": &nilMessages} {
 		t.Run(name, func(t *testing.T) {
 			store := newStore(t, factory)
 			ctx := context.Background()
@@ -109,14 +111,75 @@ func testRejectEmptyMessageReplacements[M adk.MessageType](t *testing.T, factory
 				{EventID: "replace-2", Kind: adk.SessionEventMessagesReplaced, MessagesReplaced: messages},
 			}
 			if err := store.AppendEvents(ctx, "s", batch); err == nil {
-				t.Fatal("AppendEvents accepted an empty message replacement")
+				t.Fatal("AppendEvents accepted a missing or nil replacement list")
 			}
 			// Retry the entire batch with the same IDs after correcting the replacement.
-			batch[1].MessagesReplaced = &[]M{makeMessage("summary")}
+			batch[1].MessagesReplaced = &[]M{}
 			appendEvents(t, ctx, store, "s", batch...)
 			res, err := store.LoadEvents(ctx, "s", &adk.LoadSessionEventsRequest{})
 			requireNoError(t, err)
-			requireEventsEqual(t, batch, res.Events)
+			require.Len(t, res.Events, 2)
+			require.Equal(t, batch[0], res.Events[0])
+			require.Equal(t, batch[1].EventID, res.Events[1].EventID)
+			require.Equal(t, adk.SessionEventMessagesReplaced, res.Events[1].Kind)
+			require.Empty(t, res.Events[1].MessagesReplaced)
+		})
+	}
+}
+
+// clearingAgent emits a replacement on the first turn and records each turn's inputs.
+type clearingAgent struct {
+	inputs [][]string
+}
+
+func (*clearingAgent) Name(context.Context) string        { return "clear" }
+func (*clearingAgent) Description(context.Context) string { return "clear history" }
+func (a *clearingAgent) Run(_ context.Context, in *adk.AgentInput, _ ...adk.AgentRunOption) *adk.AsyncIterator[*adk.AgentEvent] {
+	var input []string
+	for _, message := range in.Messages {
+		input = append(input, message.Content)
+	}
+	a.inputs = append(a.inputs, input)
+	iter, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
+	if len(a.inputs) == 1 {
+		gen.Send(&adk.AgentEvent{SessionEventVariant: &adk.SessionEventVariant[adk.Message]{
+			Event: &adk.SessionEvent[adk.Message]{MessagesReplaced: &[]adk.Message{}},
+		}})
+	}
+	gen.Close()
+	return iter
+}
+
+func TestRunnerReplaysExplicitEmptyReplacement(t *testing.T) {
+	ctx := context.Background()
+	for _, backend := range []string{"file", "memory-gob"} {
+		t.Run(backend, func(t *testing.T) {
+			dir := t.TempDir()
+			var store adk.SessionEventStore[adk.Message]
+			agent := &clearingAgent{}
+			for _, input := range []string{"old", "new"} {
+				if backend == "file" {
+					// Reopen the persisted log with a fresh index for each turn.
+					fs, err := NewFileStore[adk.Message](dir, nil)
+					require.NoError(t, err)
+					store = fs
+				} else if store == nil {
+					store = NewInMemoryStore[adk.Message](&InMemoryStoreConfig{EventSerializer: &schema.GobSerializer{}})
+				}
+				runner := adk.NewRunner(ctx, adk.RunnerConfig{SessionID: "s", SessionStore: store, Agent: agent})
+				it := runner.Query(ctx, input)
+				for event, ok := it.Next(); ok; event, ok = it.Next() {
+					require.NoError(t, event.Err)
+				}
+			}
+			require.Equal(t, [][]string{{"old"}, {"new"}}, agent.inputs)
+			result, err := store.LoadEvents(ctx, "s", &adk.LoadSessionEventsRequest{Kinds: []adk.SessionEventKind{adk.SessionEventMessage, adk.SessionEventMessagesReplaced}})
+			require.NoError(t, err)
+			require.Len(t, result.Events, 3)
+			require.Equal(t, "old", result.Events[0].Message.Content)
+			require.Equal(t, adk.SessionEventMessagesReplaced, result.Events[1].Kind)
+			require.Empty(t, result.Events[1].MessagesReplaced)
+			require.Equal(t, "new", result.Events[2].Message.Content)
 		})
 	}
 }

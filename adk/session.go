@@ -118,8 +118,7 @@ type SessionEventStore[M MessageType] interface {
 	// AppendEvents persists events whose Kind and payload have already been
 	// validated by Eino. Implementations handle storage integrity, including event
 	// IDs, duplicates, and serialization; they need not infer or validate Kind.
-	// Callers writing directly to a store must supply complete, valid events,
-	// including at least one message in a messages_replaced payload.
+	// Callers writing directly to a store must supply complete, valid events.
 	AppendEvents(ctx context.Context, sessionID string, events []*SessionEvent[M]) error
 }
 
@@ -163,9 +162,7 @@ type LoadSessionEventsResult[M MessageType] struct {
 // SessionEvent is session-local; stores receive the owning session id as a
 // first-class argument. The pair (session_id, event_id) globally identifies a
 // persisted event.
-// Exactly one semantic content field is active per event. The MessagesReplaced field
-// uses pointer-to-slice semantics (nil = absent, non-nil = active replacement).
-// New replacement events must contain at least one message.
+// Each new event must have exactly one active payload.
 // Persistence queues copy known payload structs and containers. Extra values
 // and opaque application payloads remain shared and must not be mutated after
 // publication. Tool parameter definitions are also shared as read-only data.
@@ -207,11 +204,16 @@ type SessionEvent[M MessageType] struct {
 
 	Message                 M                                `json:"message,omitempty"`
 	MessageStreamIncomplete *MessageStreamIncompleteEvent[M] `json:"message_stream_incomplete,omitempty"`
-	MessagesReplaced        *[]M                             `json:"messages_replaced,omitempty"`
-	MessageUpdated          *MessageUpdatedEvent[M]          `json:"message_updated,omitempty"`
-	MessageInserted         *MessageInsertedEvent[M]         `json:"message_inserted,omitempty"`
-	MessagesDeleted         *MessagesDeletedEvent            `json:"messages_deleted,omitempty"`
-	Rollback                *SessionRollbackEvent            `json:"rollback,omitempty"`
+
+	// MessagesReplaced holds the complete, ordered replacement history.
+	// New replacement events must supply a pointer to a non-nil slice. An
+	// explicit empty slice clears the history. When replaying a stored
+	// messages_replaced event, a nil field or a pointer to a nil slice also clears it.
+	MessagesReplaced *[]M                     `json:"messages_replaced,omitempty"`
+	MessageUpdated   *MessageUpdatedEvent[M]  `json:"message_updated,omitempty"`
+	MessageInserted  *MessageInsertedEvent[M] `json:"message_inserted,omitempty"`
+	MessagesDeleted  *MessagesDeletedEvent    `json:"messages_deleted,omitempty"`
+	Rollback         *SessionRollbackEvent    `json:"rollback,omitempty"`
 
 	Lifecycle *LifecycleEvent    `json:"lifecycle,omitempty"`
 	Error     *SessionErrorEvent `json:"error,omitempty"`
@@ -1362,6 +1364,14 @@ func (r *messageReplay[M]) apply(event *SessionEvent[M]) error {
 	if !isContextSessionEvent(event) {
 		return nil
 	}
+	// A stored clear can decode with only its kind. Other payloads still need validation.
+	if event.Kind == SessionEventMessagesReplaced && countActiveSessionEventPayloads(event) == 0 {
+		r.entries = nil
+		return nil
+	}
+	if err := normalizeSessionEventKind(event); err != nil {
+		return fmt.Errorf("invalid context event %q: %w", event.EventID, err)
+	}
 
 	switch {
 	case event.MessagesReplaced != nil:
@@ -1850,12 +1860,6 @@ func replayDurableContextEvents[M MessageType](events []*SessionEvent[M]) (*reco
 
 	replay := newMessageReplay[M](nil)
 	for _, event := range events[startIdx:] {
-		if !isContextSessionEvent(event) {
-			continue
-		}
-		if err := normalizeSessionEventKind(event); err != nil {
-			return nil, fmt.Errorf("reconstruct: invalid context event %q: %w", event.EventID, err)
-		}
 		if err := replay.apply(event); err != nil {
 			return nil, fmt.Errorf("reconstruct: %w", err)
 		}
