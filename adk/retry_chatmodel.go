@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/components/model"
@@ -346,8 +347,47 @@ func consumeStreamForError[M any](stream *schema.StreamReader[M]) error {
 	}
 }
 
+// Each attempt publishes one decision for both the output stream and its span.
 type retryVerdictSignal struct {
-	ch chan retryVerdict
+	ready   chan struct{}
+	verdict retryVerdict
+
+	mu       sync.Mutex
+	spanEnds []func(error)
+}
+
+func (s *retryVerdictSignal) publish(v retryVerdict) {
+	s.mu.Lock()
+	s.verdict = v
+	close(s.ready)
+	ends := s.spanEnds
+	s.spanEnds = nil
+	s.mu.Unlock()
+	for _, end := range ends {
+		end(v.Err)
+	}
+}
+
+// An outer middleware can finish an attempt before its inner model stream ends.
+func (s *retryVerdictSignal) finishSpan(end func(error)) {
+	if s == nil {
+		end(nil)
+		return
+	}
+	s.mu.Lock()
+	select {
+	case <-s.ready:
+		s.mu.Unlock()
+		end(s.verdict.Err)
+	default:
+		s.spanEnds = append(s.spanEnds, end)
+		s.mu.Unlock()
+	}
+}
+
+func (s *retryVerdictSignal) wait() retryVerdict {
+	<-s.ready
+	return s.verdict
 }
 
 type retryVerdict struct {
@@ -549,22 +589,29 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 		})
 	}()
 
-	execCtx := getTypedChatModelAgentExecCtx[M](ctx)
-
 	currentInput := input
 	currentOpts := opts
 	var lastErr error
 	var curSignal *retryVerdictSignal
 
-	// Panic recovery for verdict signal: if ShouldRetry panics, the onEOF/errWrapper closures in
-	// buildStreamConvertOptions will block forever on signal.ch, causing a goroutine leak. This
-	// defer ensures a verdict is always sent, even on panic, before re-panicking.
+	execCtx := getTypedChatModelAgentExecCtx[M](ctx)
+	streamAttempt := func(signal *retryVerdictSignal) (*schema.StreamReader[M], error) {
+		if execCtx != nil {
+			previous := execCtx.retryVerdictSignal
+			execCtx.retryVerdictSignal = signal
+			defer func() { execCtx.retryVerdictSignal = previous }()
+		}
+		return r.inner.Stream(ctx, currentInput, currentOpts...)
+	}
+
+	// Release waiters if policy evaluation panics before publishing a decision.
 	defer func() {
 		if p := recover(); p != nil {
 			if curSignal != nil {
 				select {
-				case curSignal.ch <- retryVerdict{WillRetry: false, Err: fmt.Errorf("panic: %v", p)}:
+				case <-curSignal.ready:
 				default:
+					curSignal.publish(retryVerdict{Err: fmt.Errorf("panic: %v", p)})
 				}
 			}
 			panic(p)
@@ -577,21 +624,11 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 			return nil
 		})
 
-		signal := &retryVerdictSignal{ch: make(chan retryVerdict, 1)}
+		signal := &retryVerdictSignal{ready: make(chan struct{})}
 		curSignal = signal
-		if execCtx != nil {
-			execCtx.retryVerdictSignal = signal
-		}
-
-		stream, err := r.inner.Stream(ctx, currentInput, currentOpts...)
+		stream, err := streamAttempt(signal)
 		if err != nil {
-			// Defensive no-op: when Stream() returns an error, no stream exists, so
-			// eventSenderModel never creates the StreamReaderWithConvert hooks that would
-			// read from signal.ch. This send has no consumer — it merely fills the
-			// buffered(1) slot so the panic-recovery defer (select/default) won't block
-			// if a later panic tries to send a second verdict. The signal is discarded
-			// when the next iteration creates a new one.
-			signal.ch <- retryVerdict{WillRetry: false}
+			signal.publish(retryVerdict{})
 
 			if _, ok := compose.ExtractInterruptInfo(err); ok {
 				return nil, err
@@ -647,7 +684,7 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 		msg, _, streamErr, _ := internalschema.ConcatMessageStreamPrefix(checkCopy)
 
 		if errors.Is(streamErr, ErrStreamCanceled) {
-			signal.ch <- retryVerdict{WillRetry: false}
+			signal.publish(retryVerdict{})
 			returnCopy.Close()
 			return nil, streamErr
 		}
@@ -665,7 +702,7 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 		}
 
 		if !decision.Retry {
-			signal.ch <- retryVerdict{WillRetry: false, Err: decision.RewriteError}
+			signal.publish(retryVerdict{Err: decision.RewriteError})
 
 			if decision.RewriteError != nil {
 				returnCopy.Close()
@@ -682,12 +719,12 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 		if verdictErr == nil {
 			verdictErr = fmt.Errorf("model output rejected by ShouldRetry at attempt %d", attempt+1)
 		}
-		signal.ch <- retryVerdict{
+		signal.publish(retryVerdict{
 			WillRetry:    true,
 			RetryAttempt: attempt,
 			Err:          verdictErr,
 			RejectReason: decision.RejectReason,
-		}
+		})
 		returnCopy.Close()
 
 		lastErr = verdictErr

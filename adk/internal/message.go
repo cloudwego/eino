@@ -17,6 +17,8 @@
 package internal
 
 import (
+	"errors"
+
 	"github.com/google/uuid"
 
 	"github.com/cloudwego/eino/internal/gmap"
@@ -27,6 +29,17 @@ import (
 const EinoMsgIDKey = "_eino_msg_id"
 
 const messageExtraKeySystemReminder = "_eino_adk_system_reminder"
+
+// ValidateMessageReplacement requires an explicit list for a replacement, including a clear.
+func ValidateMessageReplacement[M any](messages *[]M, replacementKind bool) error {
+	if messages == nil && !replacementKind {
+		return nil
+	}
+	if messages == nil || *messages == nil {
+		return errors.New("messages_replaced requires a non-nil message list")
+	}
+	return nil
+}
 
 // GetMessageID returns the message ID from Extra, or "" if not set.
 // Works with any map[string]any (Message.Extra or AgenticMessage.Extra).
