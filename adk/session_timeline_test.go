@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/gob"
 	"errors"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1173,6 +1174,127 @@ func TestRetryTimelineUsesRejectReasonMessage(t *testing.T) {
 		}, end.Model.Usage, "usage belongs to this attempt, not the sum of attempts")
 	}
 	assert.Equal(t, []string{"ok"}, outputs)
+}
+
+func TestStreamRetrySpanUsesPolicyVerdict(t *testing.T) {
+	iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+	ctx := withTypedChatModelAgentExecCtx(context.Background(), &chatModelAgentExecCtx{
+		generator: gen, internalTimelineEvents: true,
+	})
+
+	var calls, decisions int
+	inner := newFakeChatModel(nil, func(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+		calls++
+		msg := schema.AssistantMessage("ok", nil)
+		msg.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{TotalTokens: calls}}
+		return schema.StreamReaderFromArray([]*schema.Message{msg}), nil
+	})
+	wrapper := buildModelWrappers[Message](inner, &modelWrapperConfig{retryConfig: &ModelRetryConfig{
+		MaxRetries:  1,
+		BackoffFunc: func(context.Context, int) time.Duration { return 0 },
+		ShouldRetry: func(_ context.Context, rc *RetryContext) *RetryDecision {
+			decisions++
+			return &RetryDecision{Retry: rc.RetryAttempt == 1}
+		},
+	}})
+	out, err := wrapper.Stream(ctx, []*schema.Message{schema.UserMessage("hi")})
+	require.NoError(t, err)
+	out.Close()
+	gen.Close()
+
+	var ends []*SpanEvent
+	var streamErrors []error
+	for event, ok := iter.Next(); ok; event, ok = iter.Next() {
+		if variant := event.SessionEventVariant; variant != nil && variant.Event != nil && variant.Event.Kind == SessionEventSpanModelRequestEnd {
+			ends = append(ends, variant.Event.Span)
+		}
+		if event.Output != nil && event.Output.MessageOutput != nil {
+			stream := event.Output.MessageOutput.MessageStream
+			_, err = stream.Recv()
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			streamErrors = append(streamErrors, err)
+			stream.Close()
+		}
+	}
+	require.Equal(t, 2, decisions)
+	require.Len(t, ends, 2)
+	assert.Equal(t, SpanStatusError, ends[0].Status)
+	assert.Contains(t, ends[0].Err, "model output rejected by ShouldRetry at attempt 1")
+	assert.Equal(t, SpanStatusOK, ends[1].Status)
+	assert.Empty(t, ends[1].Err)
+	require.NotNil(t, ends[0].Model.Usage)
+	require.NotNil(t, ends[1].Model.Usage)
+	assert.Equal(t, 1, ends[0].Model.Usage.TotalTokens)
+	assert.Equal(t, 2, ends[1].Model.Usage.TotalTokens)
+	require.Len(t, streamErrors, 2)
+	var willRetry *WillRetryError
+	assert.ErrorAs(t, streamErrors[0], &willRetry)
+	assert.ErrorIs(t, streamErrors[1], io.EOF)
+}
+
+func TestStreamRetrySpanExcludesPolicyLatency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+	ctx = withTypedChatModelAgentExecCtx(ctx, &chatModelAgentExecCtx{
+		generator: gen, internalTimelineEvents: true,
+	})
+	policyStarted := make(chan time.Time, 1)
+	releasePolicy := make(chan struct{})
+	rejected := errors.New("response rejected")
+	inner := newFakeChatModel(nil, func(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+		return schema.StreamReaderFromArray([]Message{schema.AssistantMessage("chunk", nil)}), nil
+	})
+	wrapper := buildModelWrappers[Message](inner, &modelWrapperConfig{retryConfig: &ModelRetryConfig{
+		ShouldRetry: func(ctx context.Context, _ *RetryContext) *RetryDecision {
+			policyStarted <- time.Now()
+			select {
+			case <-releasePolicy:
+			case <-ctx.Done():
+			}
+			return &RetryDecision{RewriteError: rejected}
+		},
+	}})
+	result := make(chan error, 1)
+	go func() {
+		_, err := wrapper.Stream(ctx, []*schema.Message{schema.UserMessage("hi")})
+		gen.Close()
+		result <- err
+	}()
+
+	var policyStart time.Time
+	select {
+	case policyStart = <-policyStarted:
+	case <-ctx.Done():
+		t.Fatal("retry policy did not start")
+	}
+	for event, ok := iter.Next(); ; event, ok = iter.Next() {
+		require.True(t, ok)
+		if event.Output != nil && event.Output.MessageOutput != nil {
+			stream := event.Output.MessageOutput.MessageStream
+			defer stream.Close()
+			msg, err := stream.Recv()
+			require.NoError(t, err)
+			require.Equal(t, "chunk", msg.Content)
+			require.NoError(t, ctx.Err(), "first chunk waited for the policy to return")
+			close(releasePolicy)
+			_, err = stream.Recv()
+			require.ErrorIs(t, err, rejected)
+			break
+		}
+	}
+	require.ErrorIs(t, <-result, rejected)
+	var ends []*SpanEvent
+	for event, ok := iter.Next(); ok; event, ok = iter.Next() {
+		if v := event.SessionEventVariant; v != nil && v.Event != nil && v.Event.Kind == SessionEventSpanModelRequestEnd {
+			ends = append(ends, v.Event.Span)
+		}
+	}
+	require.Len(t, ends, 1)
+	assert.Equal(t, SpanStatusError, ends[0].Status)
+	assert.Equal(t, rejected.Error(), ends[0].Err)
+	assert.False(t, ends[0].EndedAt.After(policyStart), "model duration includes the policy wait")
 }
 
 func TestFailoverTimelineLinksAttemptsAndEmitsSessionErrors(t *testing.T) {

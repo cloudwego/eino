@@ -657,10 +657,18 @@ func (m *typedEventSenderModel[M]) Stream(ctx context.Context, input []M, opts .
 	// tracing consumers, so they only ever share an already-identified message.
 	result = stampFirstChunkMessageID(result)
 
+	var signal *retryVerdictSignal
+	if m.modelRetryConfig != nil && m.modelRetryConfig.ShouldRetry != nil {
+		signal = execCtx.retryVerdictSignal
+	}
+	span := modelSpanEndEventInput[M]{spanID: spanID, startEventID: startEvent.EventID, started: started}
+	if signal != nil {
+		// Capture the model's completion before the retry reader can observe EOF.
+		result = observeModelSpanStream(ctx, result, span, signal, opts...)
+	}
 	streams := result.Copy(3)
-
 	eventStream := streams[0]
-	if convertOpts := m.buildStreamConvertOptions(ctx); len(convertOpts) > 0 {
+	if convertOpts := m.buildStreamConvertOptions(ctx, signal); len(convertOpts) > 0 {
 		eventStream = schema.StreamReaderWithConvert(streams[0],
 			func(msg M) (M, error) { return msg, nil },
 			convertOpts...)
@@ -703,67 +711,57 @@ func (m *typedEventSenderModel[M]) Stream(ctx context.Context, input []M, opts .
 	execCtx.send(ctx, event)
 
 	spanStream := streams[2]
-	go func() {
-		firstChunk := time.Duration(0)
-		firstAt := time.Time{}
-		var chunks []M
-		var streamErr error
-		for {
-			msg, recvErr := spanStream.Recv()
-			if recvErr == io.EOF {
-				break
-			}
-			if recvErr != nil {
-				streamErr = recvErr
-				break
-			}
-			if firstAt.IsZero() {
-				firstAt = newEventTimestamp()
-				firstChunk = firstAt.Sub(started)
-			}
-			chunks = append(chunks, msg)
-		}
-		spanStream.Close()
-		var final M
-		if len(chunks) > 0 && streamErr == nil {
-			final, streamErr = internalschema.ConcatMessages(chunks)
-		}
-		sendSessionTimelineEvent(ctx, newModelSpanEndEvent(ctx, modelSpanEndEventInput[M]{
-			spanID:       spanID,
-			startEventID: startEvent.EventID,
-			started:      started,
-			ended:        newEventTimestamp(),
-			msg:          final,
-			err:          streamErr,
-			firstChunk:   firstChunk,
-		}, opts...))
-	}()
-
+	if signal == nil {
+		spanStream = observeModelSpanStream(ctx, spanStream, span, nil, opts...)
+	}
+	// Drive the span to completion even if the other readers stop early.
+	go consumeStreamForError(spanStream)
 	return streams[1], nil
 }
 
-// buildStreamConvertOptions constructs ConvertOption hooks that gate stream termination behind
-// the retry verdict signal protocol.
-//
-// Verdict signal lifecycle:
-//   - streamWithShouldRetry creates a new retryVerdictSignal per retry attempt, stores it in
-//     execCtx.retryVerdictSignal, and sends exactly one retryVerdict after ShouldRetry decides.
-//   - The closures below capture a *retryVerdictSignal that is nil at closure-creation time; they
-//     read the live value from execCtx.retryVerdictSignal, which is set before each model call.
-//
-// Two hooks cooperate to cover all stream termination paths:
-//   - WithErrWrapper intercepts mid-stream errors. It blocks on the verdict to decide
-//     whether to wrap the error as WillRetryError (retryable rejection), replace it with
-//     RewriteError (terminal rejection), or pass it through (accepted).
-//   - WithOnEOF intercepts clean EOF (successful stream). It blocks on the verdict to
-//     inject a WillRetryError (retryable rejection), RewriteError (terminal rejection), or
-//     pass through io.EOF (accepted).
-//
-// Both hooks share a sync.Once-guarded reader so the verdict channel is read at most once.
-// This prevents a goroutine leak when a mid-stream error is followed by EOF: errWrapper fires
-// first (caching the verdict), and onEOF reuses the cached value instead of blocking on a
-// drained channel.
-func (m *typedEventSenderModel[M]) buildStreamConvertOptions(ctx context.Context) []schema.ConvertOption {
+// observeModelSpanStream records the model result at the first terminal read.
+// The shared reader serializes these callbacks before distributing each chunk.
+func observeModelSpanStream[M MessageType](ctx context.Context, reader *schema.StreamReader[M],
+	span modelSpanEndEventInput[M], signal *retryVerdictSignal, opts ...model.Option) *schema.StreamReader[M] {
+
+	var chunks []M
+	finish := func(err error) {
+		if !span.ended.IsZero() {
+			return
+		}
+		if err == nil && len(chunks) > 0 {
+			span.msg, err = internalschema.ConcatMessages(chunks)
+		}
+		chunks = nil
+		span.err = err
+		span.ended = newEventTimestamp()
+		signal.finishSpan(func(policyErr error) {
+			completion := span
+			if completion.err == nil {
+				completion.err = policyErr
+			}
+			sendSessionTimelineEvent(ctx, newModelSpanEndEvent(ctx, completion, opts...))
+		})
+	}
+	return schema.StreamReaderWithConvert(reader, func(msg M) (M, error) {
+		if span.ended.IsZero() {
+			if len(chunks) == 0 {
+				span.firstChunk = newEventTimestamp().Sub(span.started)
+			}
+			chunks = append(chunks, msg)
+		}
+		return msg, nil
+	}, schema.WithOnEOF(func() (any, error) {
+		finish(nil)
+		return nil, io.EOF
+	}), schema.WithErrWrapper(func(err error) error {
+		finish(err)
+		return err
+	}))
+}
+
+// buildStreamConvertOptions applies retry and failover outcomes to the output stream.
+func (m *typedEventSenderModel[M]) buildStreamConvertOptions(ctx context.Context, signal *retryVerdictSignal) []schema.ConvertOption {
 	var retryAttempt int
 	_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
 		retryAttempt = st.getRetryAttempt()
@@ -784,28 +782,12 @@ func (m *typedEventSenderModel[M]) buildStreamConvertOptions(ctx context.Context
 	var retryWrapper func(error) (error, bool)
 	if m.modelRetryConfig != nil {
 		if m.modelRetryConfig.ShouldRetry != nil {
-			execCtx := getTypedChatModelAgentExecCtx[M](ctx)
-			signal := (*retryVerdictSignal)(nil)
-			if execCtx != nil {
-				signal = execCtx.retryVerdictSignal
-			}
 			if signal != nil {
-				var (
-					verdictOnce   sync.Once
-					cachedVerdict retryVerdict
-				)
-				readVerdict := func() retryVerdict {
-					verdictOnce.Do(func() {
-						cachedVerdict = <-signal.ch
-					})
-					return cachedVerdict
-				}
-
 				retryWrapper = func(err error) (error, bool) {
 					if errors.Is(err, ErrStreamCanceled) {
 						return err, false
 					}
-					verdict := readVerdict()
+					verdict := signal.wait()
 					if verdict.WillRetry {
 						return &WillRetryError{
 							ErrStr:       err.Error(),
@@ -821,7 +803,7 @@ func (m *typedEventSenderModel[M]) buildStreamConvertOptions(ctx context.Context
 				}
 
 				opts = append(opts, schema.WithOnEOF(func() (any, error) {
-					verdict := readVerdict()
+					verdict := signal.wait()
 					if verdict.WillRetry {
 						return nil, &WillRetryError{
 							ErrStr:       verdict.Err.Error(),
