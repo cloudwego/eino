@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	vpath "path"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -276,7 +277,9 @@ func (t *TypedConfig[M]) copyAndFillDefaults() (*TypedConfig[M], error) {
 			if tcID == "" {
 				tcID = uuid.NewString()
 			}
-			return filepath.Join(cfg.RootDir, "trunc", tcID), nil
+			// The offload path is written through the backend and shown to the model in the truncated notice, so it
+			// stays slash-separated on every platform: filepath.Join returns backslashes on Windows.
+			return vpath.Join(filepath.ToSlash(cfg.RootDir), "trunc", tcID), nil
 		}
 	}
 	if cfg.GenClearOffloadFilePath == nil {
@@ -285,7 +288,7 @@ func (t *TypedConfig[M]) copyAndFillDefaults() (*TypedConfig[M], error) {
 			if tcID == "" {
 				tcID = uuid.NewString()
 			}
-			return filepath.Join(cfg.RootDir, "clear", tcID), nil
+			return vpath.Join(filepath.ToSlash(cfg.RootDir), "clear", tcID), nil
 		}
 	}
 	if cfg.MaxLengthForTrunc == 0 {
