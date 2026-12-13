@@ -2068,6 +2068,82 @@ func TestCheckCancel_Parallel_PreSpawn(t *testing.T) {
 	assert.Equal(t, int32(0), atomic.LoadInt32(&model2.callCount), "Second model should never be invoked")
 }
 
+func TestCheckCancel_Parallel_BeforeSpawn_Resume(t *testing.T) {
+	ctx := context.Background()
+
+	model1 := &gatedChatModel{
+		response: &schema.Message{Role: schema.Assistant, Content: "par1"},
+		doneChan: make(chan struct{}, 1),
+	}
+	model2 := &gatedChatModel{
+		response: &schema.Message{Role: schema.Assistant, Content: "par2"},
+		doneChan: make(chan struct{}, 1),
+	}
+
+	agent1, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name: "par1", Description: "first", Instruction: "test", Model: model1,
+	})
+	assert.NoError(t, err)
+	agent2, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name: "par2", Description: "second", Instruction: "test", Model: model2,
+	})
+	assert.NoError(t, err)
+
+	parAgent, err := NewParallelAgent(ctx, &ParallelAgentConfig{
+		Name: "par", Description: "parallel test", SubAgents: []Agent{agent1, agent2},
+	})
+	assert.NoError(t, err)
+
+	store := newCancelTestStore()
+	runner := NewRunner(ctx, RunnerConfig{
+		Agent: parAgent, CheckPointStore: store, EnableStreaming: false,
+	})
+
+	cancelOpt, cancelFn := WithCancel()
+	cancelCalled, result := cancelAsync(cancelFn)
+	waitForChan(t, cancelCalled, "cancelFn was not called")
+
+	iter := runner.Run(ctx, []Message{schema.UserMessage("hello")}, cancelOpt,
+		WithCheckPointID("par-before-spawn-resume-1"))
+
+	cancelErr := drainCancelError(t, iter)
+	assert.NoError(t, result.waitDone(t))
+	assert.NotNil(t, cancelErr, "Should have CancelError")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&model1.callCount), "First model should never run before cancel")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&model2.callCount), "Second model should never run before cancel")
+
+	// Resume from the pre-spawn cancel checkpoint: both parallel sub-agents must now run.
+	resumeModel1 := &gatedChatModel{
+		response: &schema.Message{Role: schema.Assistant, Content: "resumed par1"},
+		doneChan: make(chan struct{}, 1),
+	}
+	resumeModel2 := &gatedChatModel{
+		response: &schema.Message{Role: schema.Assistant, Content: "resumed par2"},
+		doneChan: make(chan struct{}, 1),
+	}
+	resumeAgent1, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name: "par1", Description: "first", Instruction: "test", Model: resumeModel1,
+	})
+	assert.NoError(t, err)
+	resumeAgent2, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name: "par2", Description: "second", Instruction: "test", Model: resumeModel2,
+	})
+	assert.NoError(t, err)
+	resumePar, err := NewParallelAgent(ctx, &ParallelAgentConfig{
+		Name: "par", Description: "parallel test", SubAgents: []Agent{resumeAgent1, resumeAgent2},
+	})
+	assert.NoError(t, err)
+
+	runner2 := NewRunner(ctx, RunnerConfig{
+		Agent: resumePar, CheckPointStore: store, EnableStreaming: false,
+	})
+	resumeIter, err := runner2.Resume(ctx, "par-before-spawn-resume-1")
+	assert.NoError(t, err)
+	assert.Empty(t, drainResumeErrors(t, resumeIter), "Resume should complete without errors")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&resumeModel1.callCount), "First sub-agent should run on resume")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&resumeModel2.callCount), "Second sub-agent should run on resume")
+}
+
 func TestCheckCancel_Transfer_BeforeTarget(t *testing.T) {
 	ctx := context.Background()
 

@@ -107,6 +107,7 @@ type sequentialWorkflowState struct {
 
 type parallelWorkflowState struct {
 	SubAgentEvents map[int][]*agentEventWrapper
+	BeforeSpawn    bool
 }
 
 type loopWorkflowState struct {
@@ -480,6 +481,11 @@ func (a *workflowAgent) runParallel(ctx context.Context, generator *AsyncGenerat
 		childContexts       = make([]context.Context, len(a.subAgents))
 	)
 
+	// If cancelled before any sub-agent was spawned, treat this resume as a fresh run.
+	if parState != nil && parState.BeforeSpawn {
+		parState = nil
+	}
+
 	// If resuming, get the scoped ResumeInfo for each child that needs to be resumed.
 	if parState != nil {
 		agentNames, err = getNextResumeAgents(ctx, resumeInfo)
@@ -510,7 +516,7 @@ func (a *workflowAgent) runParallel(ctx context.Context, generator *AsyncGenerat
 	// Cancel check before spawning parallel goroutines. No sub-agent work
 	// is in progress, so any cancel mode is honoured at this boundary.
 	if cancelCtx := getCancelContext(ctx); cancelCtx != nil && cancelCtx.shouldCancel() {
-		state := &parallelWorkflowState{}
+		state := &parallelWorkflowState{BeforeSpawn: true}
 		event := cancelAtTransition(ctx, "Parallel workflow cancel before spawn", state)
 		generator.Send(event)
 		return nil
