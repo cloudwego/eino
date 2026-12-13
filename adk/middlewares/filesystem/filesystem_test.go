@@ -24,6 +24,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -1986,6 +1987,124 @@ func TestNewStreamingExecuteTool(t *testing.T) {
 		assert.Equal(t, "custom_execute", info.Name)
 		assert.Equal(t, "custom desc", info.Desc)
 	})
+
+	t.Run("closes upstream stream on recv error", func(t *testing.T) {
+		upSR, upSW := schema.Pipe[*filesystem.ExecuteResponse](2)
+		upSR.SetAutomaticClose()
+		t.Cleanup(upSR.Close)
+		defer upSW.Close()
+
+		wantErr := errors.New("upstream recv failure")
+		upSW.Send(nil, wantErr)
+
+		executeTool, err := newStreamingExecuteTool(&funcStreamingShell{
+			fn: func(ctx context.Context, input *filesystem.ExecuteRequest) (*schema.StreamReader[*filesystem.ExecuteResponse], error) {
+				return upSR, nil
+			},
+		}, "", "")
+		assert.NoError(t, err)
+
+		st := executeTool.(tool.StreamableTool)
+		sr, err := st.StreamableRun(context.Background(), `{"command": "fail"}`)
+		assert.NoError(t, err)
+		defer sr.Close()
+
+		_, recvErr := sr.Recv()
+		assert.ErrorIs(t, recvErr, wantErr)
+
+		// Drain until EOF so the forwarding goroutine's deferred cleanup has run.
+		_, eofErr := sr.Recv()
+		assert.Equal(t, io.EOF, eofErr)
+
+		assert.True(t, upSW.Send(&filesystem.ExecuteResponse{Output: "ignored"}, nil), "expected upstream stream reader to be closed after recv error")
+	})
+
+	t.Run("closes upstream stream on EOF", func(t *testing.T) {
+		upSR, upSW := schema.Pipe[*filesystem.ExecuteResponse](3)
+		upSR.SetAutomaticClose()
+		t.Cleanup(upSR.Close)
+		defer upSW.Close()
+
+		upSW.Send(&filesystem.ExecuteResponse{Output: "hello"}, nil)
+		upSW.Send(&filesystem.ExecuteResponse{Output: "EOF_SENTINEL"}, nil)
+
+		converted := schema.StreamReaderWithConvert(upSR, func(v *filesystem.ExecuteResponse) (*filesystem.ExecuteResponse, error) {
+			if v != nil && v.Output == "EOF_SENTINEL" {
+				return nil, io.EOF
+			}
+			return v, nil
+		})
+
+		executeTool, err := newStreamingExecuteTool(&funcStreamingShell{
+			fn: func(ctx context.Context, input *filesystem.ExecuteRequest) (*schema.StreamReader[*filesystem.ExecuteResponse], error) {
+				return converted, nil
+			},
+		}, "", "")
+		assert.NoError(t, err)
+
+		st := executeTool.(tool.StreamableTool)
+		sr, err := st.StreamableRun(context.Background(), `{"command": "echo hello"}`)
+		assert.NoError(t, err)
+		defer sr.Close()
+
+		chunk, recvErr := sr.Recv()
+		assert.NoError(t, recvErr)
+		assert.Equal(t, "hello", chunk)
+
+		_, eofErr := sr.Recv()
+		assert.Equal(t, io.EOF, eofErr)
+
+		assert.True(t, upSW.Send(&filesystem.ExecuteResponse{Output: "ignored"}, nil), "expected upstream stream reader to be closed after EOF")
+	})
+
+	t.Run("stops forwarding and closes upstream stream when consumer closes early", func(t *testing.T) {
+		upSR, upSW := schema.Pipe[*filesystem.ExecuteResponse](1)
+		upSR.SetAutomaticClose()
+		t.Cleanup(upSR.Close)
+
+		producerDone := make(chan struct{})
+		go func() {
+			defer close(producerDone)
+			defer upSW.Close()
+			for {
+				if upSW.Send(&filesystem.ExecuteResponse{Output: "chunk"}, nil) {
+					return
+				}
+			}
+		}()
+
+		executeTool, err := newStreamingExecuteTool(&funcStreamingShell{
+			fn: func(ctx context.Context, input *filesystem.ExecuteRequest) (*schema.StreamReader[*filesystem.ExecuteResponse], error) {
+				return upSR, nil
+			},
+		}, "", "")
+		assert.NoError(t, err)
+
+		st := executeTool.(tool.StreamableTool)
+		sr, err := st.StreamableRun(context.Background(), `{"command": "yes"}`)
+		assert.NoError(t, err)
+
+		chunk, recvErr := sr.Recv()
+		assert.NoError(t, recvErr)
+		assert.Equal(t, "chunk", chunk)
+
+		// Close downstream reader early; forwarding goroutine must exit and close upstream reader.
+		sr.Close()
+
+		select {
+		case <-producerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream streaming producer did not stop after consumer closed reader")
+		}
+	})
+}
+
+type funcStreamingShell struct {
+	fn func(ctx context.Context, input *filesystem.ExecuteRequest) (*schema.StreamReader[*filesystem.ExecuteResponse], error)
+}
+
+func (f *funcStreamingShell) ExecuteStreaming(ctx context.Context, input *filesystem.ExecuteRequest) (*schema.StreamReader[*filesystem.ExecuteResponse], error) {
+	return f.fn(ctx, input)
 }
 
 func TestNew_StreamingShell(t *testing.T) {
