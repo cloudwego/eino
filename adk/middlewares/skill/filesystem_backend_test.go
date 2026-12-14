@@ -497,4 +497,72 @@ description: desc
 		assert.NoError(t, err)
 		assert.Equal(t, "Content with whitespace", skill.Content)
 	})
+
+	t.Run("preserves tabs in frontmatter and markdown content", func(t *testing.T) {
+		fsBackend := filesystem.NewInMemoryBackend()
+		skillBody := "```go\ntype Config struct {\n\tHost\tstring\t`json:\"host\"`\n}\n```\n\nMakefile:\n```makefile\ntest:\n\tgo test ./...\t# run tests\n```\n\n1\tAlice\n2\tBob"
+		_ = fsBackend.Write(ctx, &filesystem.WriteRequest{
+			FilePath: "/skills/tab-skill/SKILL.md",
+			Content:  "---\nname: tab-skill\ndescription: \"handle\ttab-separated\tvalues\"\n---\n" + skillBody,
+		})
+
+		backend := &filesystemBackend{backend: fsBackend, baseDir: "/skills"}
+		skill, err := backend.loadSkillFromFile(ctx, "/skills/tab-skill/SKILL.md")
+		require.NoError(t, err)
+		assert.Equal(t, "tab-skill", skill.Name)
+		assert.Equal(t, "handle\ttab-separated\tvalues", skill.Description)
+		assert.Equal(t, skillBody, skill.Content)
+	})
+
+	t.Run("supports legacy line-numbered backend output", func(t *testing.T) {
+		fsBackend := filesystem.NewInMemoryBackend()
+		_ = fsBackend.Write(ctx, &filesystem.WriteRequest{
+			FilePath: "/skills/numbered-skill/SKILL.md",
+			Content:  "     1\t---\n     2\tname: numbered-skill\n     3\tdescription: Legacy numbered backend\n     4\t---\n     5\ttest:\n     6\t\tgo test ./...\t# keep tabs\n",
+		})
+
+		backend := &filesystemBackend{backend: fsBackend, baseDir: "/skills"}
+		skill, err := backend.loadSkillFromFile(ctx, "/skills/numbered-skill/SKILL.md")
+		require.NoError(t, err)
+		assert.Equal(t, "numbered-skill", skill.Name)
+		assert.Equal(t, "Legacy numbered backend", skill.Description)
+		assert.Equal(t, "test:\n\tgo test ./...\t# keep tabs", skill.Content)
+	})
+}
+
+func TestStripLineNumbers(t *testing.T) {
+	t.Run("preserves raw content containing tabs", func(t *testing.T) {
+		raw := "---\nname: go-skill\ndescription: \"a\tb\"\n---\n\tindented\nfoo\tbar\n1\trow"
+		assert.Equal(t, raw, stripLineNumbers(raw))
+	})
+
+	t.Run("strips sequential padded line numbers while preserving content tabs", func(t *testing.T) {
+		numbered := "     1\t---\n     2\tname: my-skill\n     3\tdescription: desc\n     4\t---\n     5\t\n     6\t\tindented\n     7\tcol1\tcol2"
+		want := "---\nname: my-skill\ndescription: desc\n---\n\n\tindented\ncol1\tcol2"
+		assert.Equal(t, want, stripLineNumbers(numbered))
+	})
+
+	t.Run("strips sequential unpadded line numbers with trailing newline", func(t *testing.T) {
+		numbered := "1\t---\n2\tname: my-skill\n3\t---\n4\tbody\n"
+		want := "---\nname: my-skill\n---\nbody\n"
+		assert.Equal(t, want, stripLineNumbers(numbered))
+	})
+
+	t.Run("preserves non-sequential or zero-based tab-separated rows", func(t *testing.T) {
+		nonSequential := "1\tAlice\n3\tBob"
+		assert.Equal(t, nonSequential, stripLineNumbers(nonSequential))
+
+		zeroBased := "0\tZero\n1\tOne"
+		assert.Equal(t, zeroBased, stripLineNumbers(zeroBased))
+
+		leadingZero := "01\tOne\n02\tTwo"
+		assert.Equal(t, leadingZero, stripLineNumbers(leadingZero))
+
+		mixed := "1\tAlice\nnot-numbered\tBob"
+		assert.Equal(t, mixed, stripLineNumbers(mixed))
+	})
+
+	t.Run("empty string", func(t *testing.T) {
+		assert.Equal(t, "", stripLineNumbers(""))
+	})
 }

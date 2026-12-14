@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -149,17 +150,58 @@ func (b *filesystemBackend) loadSkillFromFile(ctx context.Context, path string) 
 	}, nil
 }
 
+// stripLineNumbers removes sequential 1-based line-number prefixes (e.g. "     1\t")
+// when all lines in data carry them, while preserving raw content that contains tabs.
 func stripLineNumbers(data string) string {
+	if data == "" {
+		return data
+	}
+
+	firstLine := data
+	if nlIdx := strings.IndexByte(data, '\n'); nlIdx != -1 {
+		firstLine = data[:nlIdx]
+	}
+	expectedLine, _, ok := parseLineNumberPrefix(firstLine)
+	if !ok {
+		return data
+	}
+
 	lines := strings.Split(data, "\n")
-	result := make([]string, 0, len(lines))
-	for _, line := range lines {
-		idx := strings.Index(line, "\t")
-		if idx != -1 {
-			line = line[idx+1:]
+	checkLen := len(lines)
+	if checkLen > 1 && lines[checkLen-1] == "" {
+		checkLen--
+	}
+
+	result := make([]string, len(lines))
+	for i := 0; i < checkLen; i++ {
+		n, rest, matched := parseLineNumberPrefix(lines[i])
+		if !matched || n < expectedLine || n-expectedLine != i {
+			return data
 		}
-		result = append(result, line)
+		result[i] = rest
 	}
 	return strings.Join(result, "\n")
+}
+
+func parseLineNumberPrefix(line string) (int, string, bool) {
+	tabIdx := strings.IndexByte(line, '\t')
+	if tabIdx <= 0 {
+		return 0, "", false
+	}
+	prefix := strings.TrimLeft(line[:tabIdx], " ")
+	if prefix == "" || prefix[0] == '0' {
+		return 0, "", false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if prefix[i] < '0' || prefix[i] > '9' {
+			return 0, "", false
+		}
+	}
+	n, err := strconv.Atoi(prefix)
+	if err != nil || n <= 0 {
+		return 0, "", false
+	}
+	return n, line[tabIdx+1:], true
 }
 
 func parseFrontmatter(data string) (frontmatter string, content string, err error) {
