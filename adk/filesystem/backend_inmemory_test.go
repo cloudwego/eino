@@ -2495,3 +2495,69 @@ func TestInMemoryBackend_Read_NoLimit(t *testing.T) {
 		}
 	})
 }
+
+func TestInMemoryBackend_GrepRaw_LineBoundaryEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	backend := NewInMemoryBackend()
+
+	_ = backend.Write(ctx, &WriteRequest{FilePath: "/a/empty.go", Content: ""})
+	_ = backend.Write(ctx, &WriteRequest{FilePath: "/a/trailing.go", Content: "first\n"})
+	_ = backend.Write(ctx, &WriteRequest{FilePath: "/a/blanks.go", Content: "alpha\n\nbeta\n"})
+	_ = backend.Write(ctx, &WriteRequest{FilePath: "/b/other.txt", Content: "alpha\n"})
+
+	t.Run("matches empty lines including empty file and trailing newline", func(t *testing.T) {
+		matches, err := backend.GrepRaw(ctx, &GrepRequest{
+			Pattern:  "^$",
+			Path:     "/a",
+			FileType: "go",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		expected := []GrepMatch{
+			{Path: "/a/blanks.go", Line: 2, Content: ""},
+			{Path: "/a/blanks.go", Line: 4, Content: ""},
+			{Path: "/a/empty.go", Line: 1, Content: ""},
+			{Path: "/a/trailing.go", Line: 2, Content: ""},
+		}
+		if len(matches) != len(expected) {
+			t.Fatalf("expected %d matches, got %d: %+v", len(expected), len(matches), matches)
+		}
+		for i := range expected {
+			if matches[i] != expected[i] {
+				t.Errorf("match[%d] = %+v, want %+v", i, matches[i], expected[i])
+			}
+		}
+	})
+
+	t.Run("no matches across multiple files returns empty result", func(t *testing.T) {
+		matches, err := backend.GrepRaw(ctx, &GrepRequest{
+			Pattern:  "nonexistent-token",
+			FileType: "go",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(matches) != 0 {
+			t.Fatalf("expected 0 matches, got %d: %+v", len(matches), matches)
+		}
+	})
+
+	t.Run("combined path glob and file type filters", func(t *testing.T) {
+		matches, err := backend.GrepRaw(ctx, &GrepRequest{
+			Pattern:  "^alpha$",
+			Path:     "/a",
+			Glob:     "*.go",
+			FileType: "go",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		expected := []GrepMatch{
+			{Path: "/a/blanks.go", Line: 1, Content: "alpha"},
+		}
+		if len(matches) != len(expected) || matches[0] != expected[0] {
+			t.Fatalf("got %+v, want %+v", matches, expected)
+		}
+	})
+}

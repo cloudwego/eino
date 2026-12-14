@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -266,14 +267,9 @@ func (b *InMemoryBackend) grepFilesInParallel(filteredFiles []string, re *regexp
 		numWorkers = 10
 	}
 
-	type fileTask struct {
-		path    string
-		content string
-	}
-
-	tasks := make(chan fileTask, len(filteredFiles))
-	results := make(chan []GrepMatch, len(filteredFiles))
-	errChan := make(chan error, numWorkers)
+	workerMatches := make([][]GrepMatch, numWorkers)
+	workerErrs := make([]error, numWorkers)
+	var nextIdx int64
 
 	var wg sync.WaitGroup
 	for i := 0; i < numWorkers; i++ {
@@ -282,61 +278,51 @@ func (b *InMemoryBackend) grepFilesInParallel(filteredFiles []string, re *regexp
 			defer wg.Done()
 			defer func() {
 				if r := recover(); r != nil {
-					errChan <- fmt.Errorf("worker %d panic: %v", workerID, r)
+					workerErrs[workerID] = fmt.Errorf("worker %d panic: %v", workerID, r)
 				}
 			}()
 
-			collector := newGrepCollector()
-			for task := range tasks {
-				fileMatches := collector.findMatches(task.path, task.content, re, req)
-				if len(fileMatches) > 0 {
-					results <- fileMatches
+			collector := &grepCollector{}
+			var localMatches []GrepMatch
+			for {
+				idx := int(atomic.AddInt64(&nextIdx, 1) - 1)
+				if idx >= len(filteredFiles) {
+					break
 				}
+				filePath := filteredFiles[idx]
+				entry := b.files[filePath]
+				if entry == nil {
+					continue
+				}
+				localMatches = collector.appendMatches(localMatches, filePath, entry.content, re, req)
 			}
+			workerMatches[workerID] = localMatches
 		}(i)
 	}
 
-	for _, filePath := range filteredFiles {
-		entry := b.files[filePath]
-		tasks <- fileTask{
-			path:    filePath,
-			content: entry.content,
-		}
-	}
-	close(tasks)
+	wg.Wait()
 
-	go func() {
-		wg.Wait()
-		close(results)
-		close(errChan)
-	}()
-
-	var allMatches []GrepMatch
 	var errs []error
-
-	for {
-		select {
-		case matches, ok := <-results:
-			if !ok {
-				results = nil
-			} else {
-				allMatches = append(allMatches, matches...)
-			}
-		case err, ok := <-errChan:
-			if !ok {
-				errChan = nil
-			} else if err != nil {
-				errs = append(errs, err)
-			}
-		}
-
-		if results == nil && errChan == nil {
-			break
+	for _, err := range workerErrs {
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
-
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("grep failed with %d error(s): %v", len(errs), errs[0])
+	}
+
+	totalMatches := 0
+	for _, matches := range workerMatches {
+		totalMatches += len(matches)
+	}
+	if totalMatches == 0 {
+		return nil, nil
+	}
+
+	allMatches := make([]GrepMatch, 0, totalMatches)
+	for _, matches := range workerMatches {
+		allMatches = append(allMatches, matches...)
 	}
 
 	return allMatches, nil
@@ -355,12 +341,16 @@ func (b *InMemoryBackend) compilePattern(req *GrepRequest) (*regexp.Regexp, erro
 }
 
 func (b *InMemoryBackend) filterFiles(searchPath string, req *GrepRequest) ([]string, error) {
-	var candidateFiles []string
+	candidateFiles := make([]string, 0, len(b.files))
+	searchPrefix := ""
+	if searchPath != "/" {
+		searchPrefix = searchPath + "/"
+	}
 
 	for filePath := range b.files {
 		normalizedFilePath := normalizePath(filePath)
 
-		if searchPath != "/" && !strings.HasPrefix(normalizedFilePath, searchPath+"/") && normalizedFilePath != searchPath {
+		if searchPath != "/" && !strings.HasPrefix(normalizedFilePath, searchPrefix) && normalizedFilePath != searchPath {
 			continue
 		}
 
@@ -383,16 +373,17 @@ func (b *InMemoryBackend) filterFiles(searchPath string, req *GrepRequest) ([]st
 }
 
 func (b *InMemoryBackend) filterByGlob(files []string, searchPath string, globPattern string) ([]string, error) {
-	var result []string
+	matchFullPath := strings.Contains(globPattern, "/") || strings.Contains(globPattern, "**")
+	searchPrefix := "/"
+	if searchPath != "/" {
+		searchPrefix = searchPath + "/"
+	}
 
+	result := files[:0]
 	for _, filePath := range files {
 		var matchPath string
-		if strings.Contains(globPattern, "/") || strings.Contains(globPattern, "**") {
-			if searchPath == "/" {
-				matchPath = strings.TrimPrefix(filePath, "/")
-			} else {
-				matchPath = strings.TrimPrefix(filePath, searchPath+"/")
-			}
+		if matchFullPath {
+			matchPath = strings.TrimPrefix(filePath, searchPrefix)
 		} else {
 			matchPath = filepath.Base(filePath)
 		}
@@ -410,7 +401,7 @@ func (b *InMemoryBackend) filterByGlob(files []string, searchPath string, globPa
 }
 
 func (b *InMemoryBackend) filterByFileType(files []string, fileType string) []string {
-	var result []string
+	result := files[:0]
 
 	for _, filePath := range files {
 		ext := strings.TrimPrefix(filepath.Ext(filePath), ".")
@@ -422,86 +413,87 @@ func (b *InMemoryBackend) filterByFileType(files []string, fileType string) []st
 	return result
 }
 
+// fileTypeExtensions maps ripgrep-style file types to their corresponding file extensions.
+var fileTypeExtensions = map[string][]string{
+	"ada":          {"adb", "ads"},
+	"agda":         {"agda", "lagda"},
+	"aidl":         {"aidl"},
+	"amake":        {"bp", "mk"},
+	"asciidoc":     {"adoc", "asc", "asciidoc"},
+	"asm":          {"S", "asm", "s"},
+	"asp":          {"ascx", "asp", "aspx"},
+	"ats":          {"ats", "dats", "hats", "sats"},
+	"avro":         {"avdl", "avpr", "avsc"},
+	"awk":          {"awk"},
+	"bat":          {"bat"},
+	"bazel":        {"BUILD", "bazel", "bzl"},
+	"bitbake":      {"bb", "bbappend", "bbclass", "conf", "inc"},
+	"c":            {"c", "h", "H", "cats"},
+	"cabal":        {"cabal"},
+	"cbor":         {"cbor"},
+	"ceylon":       {"ceylon"},
+	"clojure":      {"clj", "cljc", "cljs", "cljx"},
+	"cmake":        {"cmake"},
+	"coffeescript": {"coffee"},
+	"config":       {"cfg", "conf", "config", "ini"},
+	"coq":          {"v"},
+	"cpp":          {"C", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "h++", "inl"},
+	"crystal":      {"cr", "ecr"},
+	"cs":           {"cs"},
+	"csharp":       {"cs"},
+	"cshtml":       {"cshtml"},
+	"css":          {"css", "scss", "sass", "less"},
+	"csv":          {"csv"},
+	"cuda":         {"cu", "cuh"},
+	"cython":       {"pxd", "pxi", "pyx"},
+	"d":            {"d"},
+	"dart":         {"dart"},
+	"devicetree":   {"dts", "dtsi"},
+	"dhall":        {"dhall"},
+	"diff":         {"diff", "patch"},
+	"docker":       {"dockerfile"},
+	"go":           {"go"},
+	"groovy":       {"gradle", "groovy"},
+	"haskell":      {"c2hs", "cpphs", "hs", "hsc", "lhs"},
+	"html":         {"ejs", "htm", "html"},
+	"java":         {"java", "jsp", "jspx", "properties"},
+	"js":           {"cjs", "js", "jsx", "mjs", "vue"},
+	"json":         {"json", "sarif"},
+	"jsonl":        {"jsonl"},
+	"julia":        {"jl"},
+	"jupyter":      {"ipynb", "jpynb"},
+	"kotlin":       {"kt", "kts"},
+	"less":         {"less"},
+	"lua":          {"lua"},
+	"make":         {"mak", "mk"},
+	"markdown":     {"markdown", "md", "mdown", "mdwn", "mdx", "mkd", "mkdn"},
+	"md":           {"markdown", "md", "mdown", "mdwn", "mdx", "mkd", "mkdn"},
+	"matlab":       {"m"},
+	"ocaml":        {"ml", "mli", "mll", "mly"},
+	"perl":         {"PL", "perl", "pl", "plh", "plx", "pm", "t"},
+	"php":          {"php", "php3", "php4", "php5", "php7", "php8", "pht", "phtml"},
+	"python":       {"py", "pyi"},
+	"py":           {"py", "pyi"},
+	"ruby":         {"gemspec", "rb", "rbw"},
+	"rust":         {"rs"},
+	"sass":         {"sass", "scss"},
+	"scala":        {"sbt", "scala"},
+	"sh":           {"bash", "sh", "zsh"},
+	"sql":          {"psql", "sql"},
+	"swift":        {"swift"},
+	"toml":         {"toml"},
+	"ts":           {"cts", "mts", "ts", "tsx"},
+	"typescript":   {"cts", "mts", "ts", "tsx"},
+	"txt":          {"txt"},
+	"vue":          {"vue"},
+	"xml":          {"dtd", "xml", "xsd", "xsl", "xslt"},
+	"yaml":         {"yaml", "yml"},
+	"zig":          {"zig"},
+}
+
 // matchFileType checks if the file extension matches the given file type.
 func matchFileType(ext, fileType string) bool {
-	typeMap := map[string][]string{
-		"ada":          {"adb", "ads"},
-		"agda":         {"agda", "lagda"},
-		"aidl":         {"aidl"},
-		"amake":        {"bp", "mk"},
-		"asciidoc":     {"adoc", "asc", "asciidoc"},
-		"asm":          {"S", "asm", "s"},
-		"asp":          {"ascx", "asp", "aspx"},
-		"ats":          {"ats", "dats", "hats", "sats"},
-		"avro":         {"avdl", "avpr", "avsc"},
-		"awk":          {"awk"},
-		"bat":          {"bat"},
-		"bazel":        {"BUILD", "bazel", "bzl"},
-		"bitbake":      {"bb", "bbappend", "bbclass", "conf", "inc"},
-		"c":            {"c", "h", "H", "cats"},
-		"cabal":        {"cabal"},
-		"cbor":         {"cbor"},
-		"ceylon":       {"ceylon"},
-		"clojure":      {"clj", "cljc", "cljs", "cljx"},
-		"cmake":        {"cmake"},
-		"coffeescript": {"coffee"},
-		"config":       {"cfg", "conf", "config", "ini"},
-		"coq":          {"v"},
-		"cpp":          {"C", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "h++", "inl"},
-		"crystal":      {"cr", "ecr"},
-		"cs":           {"cs"},
-		"csharp":       {"cs"},
-		"cshtml":       {"cshtml"},
-		"css":          {"css", "scss", "sass", "less"},
-		"csv":          {"csv"},
-		"cuda":         {"cu", "cuh"},
-		"cython":       {"pxd", "pxi", "pyx"},
-		"d":            {"d"},
-		"dart":         {"dart"},
-		"devicetree":   {"dts", "dtsi"},
-		"dhall":        {"dhall"},
-		"diff":         {"diff", "patch"},
-		"docker":       {"dockerfile"},
-		"go":           {"go"},
-		"groovy":       {"gradle", "groovy"},
-		"haskell":      {"c2hs", "cpphs", "hs", "hsc", "lhs"},
-		"html":         {"ejs", "htm", "html"},
-		"java":         {"java", "jsp", "jspx", "properties"},
-		"js":           {"cjs", "js", "jsx", "mjs", "vue"},
-		"json":         {"json", "sarif"},
-		"jsonl":        {"jsonl"},
-		"julia":        {"jl"},
-		"jupyter":      {"ipynb", "jpynb"},
-		"kotlin":       {"kt", "kts"},
-		"less":         {"less"},
-		"lua":          {"lua"},
-		"make":         {"mak", "mk"},
-		"markdown":     {"markdown", "md", "mdown", "mdwn", "mdx", "mkd", "mkdn"},
-		"md":           {"markdown", "md", "mdown", "mdwn", "mdx", "mkd", "mkdn"},
-		"matlab":       {"m"},
-		"ocaml":        {"ml", "mli", "mll", "mly"},
-		"perl":         {"PL", "perl", "pl", "plh", "plx", "pm", "t"},
-		"php":          {"php", "php3", "php4", "php5", "php7", "php8", "pht", "phtml"},
-		"python":       {"py", "pyi"},
-		"py":           {"py", "pyi"},
-		"ruby":         {"gemspec", "rb", "rbw"},
-		"rust":         {"rs"},
-		"sass":         {"sass", "scss"},
-		"scala":        {"sbt", "scala"},
-		"sh":           {"bash", "sh", "zsh"},
-		"sql":          {"psql", "sql"},
-		"swift":        {"swift"},
-		"toml":         {"toml"},
-		"ts":           {"cts", "mts", "ts", "tsx"},
-		"typescript":   {"cts", "mts", "ts", "tsx"},
-		"txt":          {"txt"},
-		"vue":          {"vue"},
-		"xml":          {"dtd", "xml", "xsd", "xsl", "xslt"},
-		"yaml":         {"yaml", "yml"},
-		"zig":          {"zig"},
-	}
-
-	if exts, ok := typeMap[fileType]; ok {
+	if exts, ok := fileTypeExtensions[fileType]; ok {
 		for _, e := range exts {
 			if ext == e {
 				return true
@@ -730,17 +722,14 @@ func newGrepCollector() *grepCollector {
 }
 
 func (c *grepCollector) processFile(filePath, content string, re *regexp.Regexp, req *GrepRequest) {
-	fileMatches := c.findMatches(filePath, content, re, req)
-	if len(fileMatches) > 0 {
-		c.allMatches = append(c.allMatches, fileMatches...)
-	}
+	c.allMatches = c.appendMatches(c.allMatches, filePath, content, re, req)
 }
 
-func (c *grepCollector) findMatches(filePath, content string, re *regexp.Regexp, req *GrepRequest) []GrepMatch {
+func (c *grepCollector) appendMatches(dst []GrepMatch, filePath, content string, re *regexp.Regexp, req *GrepRequest) []GrepMatch {
 	if req.EnableMultiline {
-		return c.findMultilineMatches(filePath, content, re)
+		return append(dst, c.findMultilineMatches(filePath, content, re)...)
 	}
-	return c.findSingleLineMatches(filePath, content, re)
+	return c.appendSingleLineMatches(dst, filePath, content, re)
 }
 
 func (c *grepCollector) findMultilineMatches(filePath, content string, re *regexp.Regexp) []GrepMatch {
@@ -765,19 +754,31 @@ func (c *grepCollector) findMultilineMatches(filePath, content string, re *regex
 	return fileMatches
 }
 
-func (c *grepCollector) findSingleLineMatches(filePath, content string, re *regexp.Regexp) []GrepMatch {
-	var fileMatches []GrepMatch
-	lines := strings.Split(content, "\n")
-	for lineNum, line := range lines {
+func (c *grepCollector) appendSingleLineMatches(dst []GrepMatch, filePath, content string, re *regexp.Regexp) []GrepMatch {
+	lineNum := 1
+	rest := content
+	for {
+		idx := strings.IndexByte(rest, '\n')
+		var line string
+		if idx == -1 {
+			line = rest
+		} else {
+			line = rest[:idx]
+		}
 		if re.MatchString(line) {
-			fileMatches = append(fileMatches, GrepMatch{
+			dst = append(dst, GrepMatch{
 				Path:    filePath,
-				Line:    lineNum + 1,
+				Line:    lineNum,
 				Content: line,
 			})
 		}
+		if idx == -1 {
+			break
+		}
+		rest = rest[idx+1:]
+		lineNum++
 	}
-	return fileMatches
+	return dst
 }
 
 func (c *grepCollector) buildResults(b *InMemoryBackend, req *GrepRequest) []GrepMatch {
