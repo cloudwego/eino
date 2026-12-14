@@ -1057,6 +1057,9 @@ func newStreamingExecuteTool(sb filesystem.StreamingShell, name string, desc str
 				if e != nil {
 					sw.Send("", fmt.Errorf("panic: %v,\n stack: %s", e, string(debug.Stack())))
 				}
+				if result != nil {
+					result.Close()
+				}
 				sw.Close()
 			}()
 
@@ -1088,7 +1091,9 @@ func newStreamingExecuteTool(sb filesystem.StreamingShell, name string, desc str
 					parts = append(parts, "[Output was truncated due to size limits]")
 				}
 				if len(parts) > 0 {
-					sw.Send(strings.Join(parts, "\n"), nil)
+					if sw.Send(strings.Join(parts, "\n"), nil) {
+						return
+					}
 					hasSentContent = true
 				}
 			}
