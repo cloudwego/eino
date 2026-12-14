@@ -627,7 +627,8 @@ func TestConcatAgenticMessages(t *testing.T) {
 					{
 						Type: ContentBlockTypeMCPToolCall,
 						MCPToolCall: &MCPToolCall{
-							Arguments: `":123}`,
+							ApprovalRequestID: "approval_1",
+							Arguments:         `":123}`,
 						},
 						StreamingMeta: &StreamingMeta{Index: 0},
 					},
@@ -641,7 +642,12 @@ func TestConcatAgenticMessages(t *testing.T) {
 		assert.Equal(t, "mcp-server", result.ContentBlocks[0].MCPToolCall.ServerLabel)
 		assert.Equal(t, "mcp_call_1", result.ContentBlocks[0].MCPToolCall.CallID)
 		assert.Equal(t, "mcp_func", result.ContentBlocks[0].MCPToolCall.Name)
+		assert.Equal(t, "approval_1", result.ContentBlocks[0].MCPToolCall.ApprovalRequestID)
 		assert.Equal(t, `{"arg":123}`, result.ContentBlocks[0].MCPToolCall.Arguments)
+
+		msgs[0].ContentBlocks[0].MCPToolCall.ApprovalRequestID = "approval_2"
+		_, err = ConcatAgenticMessages(msgs)
+		require.ErrorContains(t, err, "approval request ID")
 	})
 
 	t.Run("concat mcp tool result", func(t *testing.T) {

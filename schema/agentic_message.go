@@ -1841,6 +1841,12 @@ func concatMCPToolCalls(calls []*MCPToolCall) (*MCPToolCall, error) {
 			return nil, fmt.Errorf("expected server label '%s' for mcp tool call, but got '%s'", ret.ServerLabel, c.ServerLabel)
 		}
 
+		if ret.ApprovalRequestID == "" {
+			ret.ApprovalRequestID = c.ApprovalRequestID
+		} else if c.ApprovalRequestID != "" && c.ApprovalRequestID != ret.ApprovalRequestID {
+			return nil, fmt.Errorf("expected approval request ID '%s' for mcp tool call, but got '%s'", ret.ApprovalRequestID, c.ApprovalRequestID)
+		}
+
 		if ret.CallID == "" {
 			ret.CallID = c.CallID
 		} else if c.CallID != "" && c.CallID != ret.CallID {
