@@ -130,26 +130,38 @@ func (t *eventSenderInvokableTool) InvokableRun(ctx context.Context, _ string, _
 type eventSenderStreamableTool struct {
 	name   string
 	chunks []string
+	action *AgentAction
 }
 
 func (t *eventSenderStreamableTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{Name: t.name, Desc: "streamable test tool"}, nil
 }
 
-func (t *eventSenderStreamableTool) StreamableRun(_ context.Context, _ string, _ ...tool.Option) (*schema.StreamReader[string], error) {
+func (t *eventSenderStreamableTool) StreamableRun(ctx context.Context, _ string, _ ...tool.Option) (*schema.StreamReader[string], error) {
+	if t.action != nil {
+		if err := SendToolGenAction(ctx, t.name, t.action); err != nil {
+			return nil, err
+		}
+	}
 	return schema.StreamReaderFromArray(t.chunks), nil
 }
 
 type eventSenderEnhancedInvokableTool struct {
-	name string
-	text string
+	name   string
+	text   string
+	action *AgentAction
 }
 
 func (t *eventSenderEnhancedInvokableTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{Name: t.name, Desc: "enhanced invokable test tool"}, nil
 }
 
-func (t *eventSenderEnhancedInvokableTool) InvokableRun(_ context.Context, _ *schema.ToolArgument, _ ...tool.Option) (*schema.ToolResult, error) {
+func (t *eventSenderEnhancedInvokableTool) InvokableRun(ctx context.Context, _ *schema.ToolArgument, _ ...tool.Option) (*schema.ToolResult, error) {
+	if t.action != nil {
+		if err := SendToolGenAction(ctx, t.name, t.action); err != nil {
+			return nil, err
+		}
+	}
 	return &schema.ToolResult{
 		Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: t.text}},
 	}, nil
@@ -158,13 +170,19 @@ func (t *eventSenderEnhancedInvokableTool) InvokableRun(_ context.Context, _ *sc
 type eventSenderEnhancedStreamableTool struct {
 	name   string
 	chunks []string
+	action *AgentAction
 }
 
 func (t *eventSenderEnhancedStreamableTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{Name: t.name, Desc: "enhanced streamable test tool"}, nil
 }
 
-func (t *eventSenderEnhancedStreamableTool) StreamableRun(_ context.Context, _ *schema.ToolArgument, _ ...tool.Option) (*schema.StreamReader[*schema.ToolResult], error) {
+func (t *eventSenderEnhancedStreamableTool) StreamableRun(ctx context.Context, _ *schema.ToolArgument, _ ...tool.Option) (*schema.StreamReader[*schema.ToolResult], error) {
+	if t.action != nil {
+		if err := SendToolGenAction(ctx, t.name, t.action); err != nil {
+			return nil, err
+		}
+	}
 	results := make([]*schema.ToolResult, 0, len(t.chunks))
 	for _, chunk := range t.chunks {
 		results = append(results, &schema.ToolResult{
@@ -589,9 +607,9 @@ func TestEventSenderToolWrapper_AllToolKinds_ModifyFilterDisable(t *testing.T) {
 					&eventSenderInvokableTool{name: "inv_tool", result: "inv-res"},
 					&eventSenderInvokableTool{name: "noisy_tool", result: "drop-me"},
 					&eventSenderInvokableTool{name: "action_tool", result: "act-res", action: &AgentAction{CustomizedAction: "keep-me"}},
-					&eventSenderStreamableTool{name: "str_tool", chunks: []string{"s1-", "s2"}},
-					&eventSenderEnhancedInvokableTool{name: "enh_inv_tool", text: "enh-inv"},
-					&eventSenderEnhancedStreamableTool{name: "enh_str_tool", chunks: []string{"e1-", "e2"}},
+					&eventSenderStreamableTool{name: "str_tool", chunks: []string{"s1-", "s2"}, action: &AgentAction{CustomizedAction: "str-act"}},
+					&eventSenderEnhancedInvokableTool{name: "enh_inv_tool", text: "enh-inv", action: &AgentAction{CustomizedAction: "enh-inv-act"}},
+					&eventSenderEnhancedStreamableTool{name: "enh_str_tool", chunks: []string{"e1-", "e2"}, action: &AgentAction{CustomizedAction: "enh-str-act"}},
 				),
 			},
 			Handlers: []ChatModelAgentMiddleware{
@@ -645,6 +663,12 @@ func TestEventSenderToolWrapper_AllToolKinds_ModifyFilterDisable(t *testing.T) {
 		assert.Equal(t, "custom-inv-msg-id", GetMessageID(toolEventsByName["inv_tool"].Output.MessageOutput.Message))
 		require.NotNil(t, toolEventsByName["action_tool"].Action)
 		assert.Equal(t, "keep-me", toolEventsByName["action_tool"].Action.CustomizedAction)
+		require.NotNil(t, toolEventsByName["str_tool"].Action)
+		assert.Equal(t, "str-act", toolEventsByName["str_tool"].Action.CustomizedAction)
+		require.NotNil(t, toolEventsByName["enh_inv_tool"].Action)
+		assert.Equal(t, "enh-inv-act", toolEventsByName["enh_inv_tool"].Action.CustomizedAction)
+		require.NotNil(t, toolEventsByName["enh_str_tool"].Action)
+		assert.Equal(t, "enh-str-act", toolEventsByName["enh_str_tool"].Action.CustomizedAction)
 
 		strMsg, err := toolEventsByName["str_tool"].Output.MessageOutput.GetMessage()
 		require.NoError(t, err)
@@ -830,4 +854,212 @@ func TestTypedEventSenderWrappers_AgenticMessage(t *testing.T) {
 			assert.Equal(t, int32(1), atomic.LoadInt32(&capture.callCount))
 		})
 	}
+}
+
+type wrapErrorToolHandler struct {
+	*BaseChatModelAgentMiddleware
+	wrapErr error
+}
+
+func (h *wrapErrorToolHandler) WrapInvokableToolCall(_ context.Context, _ InvokableToolCallEndpoint, _ *ToolContext) (InvokableToolCallEndpoint, error) {
+	return nil, h.wrapErr
+}
+
+func (h *wrapErrorToolHandler) WrapStreamableToolCall(_ context.Context, _ StreamableToolCallEndpoint, _ *ToolContext) (StreamableToolCallEndpoint, error) {
+	return nil, h.wrapErr
+}
+
+func (h *wrapErrorToolHandler) WrapEnhancedInvokableToolCall(_ context.Context, _ EnhancedInvokableToolCallEndpoint, _ *ToolContext) (EnhancedInvokableToolCallEndpoint, error) {
+	return nil, h.wrapErr
+}
+
+func (h *wrapErrorToolHandler) WrapEnhancedStreamableToolCall(_ context.Context, _ EnhancedStreamableToolCallEndpoint, _ *ToolContext) (EnhancedStreamableToolCallEndpoint, error) {
+	return nil, h.wrapErr
+}
+
+// TestEventSender_EdgeCasesAndErrorBranches verifies defensive guards, error propagation, and fallback paths in event sender and retry wrappers.
+func TestEventSender_EdgeCasesAndErrorBranches(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("OptionAndHelperGuards", func(t *testing.T) {
+		_ = NewEventSenderModelWrapper(nil)
+		assert.Nil(t, eventMessageStream[*schema.Message](nil))
+		assert.Nil(t, eventMessageStream(EventFromMessage(schema.AssistantMessage("plain", nil), nil, schema.Assistant, "")))
+		assert.Nil(t, applyTypedEventModifier[*schema.Message](ctx, func(_ context.Context, e *AgentEvent) *AgentEvent { return e }, nil, nil))
+		(&typedEventSenderModelWrapper[*schema.Message]{}).isEventSenderModelWrapper()
+		(&typedEventSenderToolWrapper[*schema.Message]{}).isEventSenderToolWrapper()
+		assert.False(t, hasUserEventSenderModelWrapper([]ChatModelAgentMiddleware{&BaseChatModelAgentMiddleware{}}))
+		assert.Nil(t, textToFunctionToolResultBlocks(""))
+
+		markAgenticMessageStreamingMeta(nil, 0)
+		am := &schema.AgenticMessage{
+			Role: schema.AgenticRoleTypeAssistant,
+			ContentBlocks: []*schema.ContentBlock{
+				nil,
+				schema.NewContentBlock(&schema.AssistantGenText{Text: "ok"}),
+			},
+		}
+		markAgenticMessageStreamingMeta(am, 2)
+		require.NotNil(t, am.ContentBlocks[1].StreamingMeta)
+		assert.Equal(t, 2, am.ContentBlocks[1].StreamingMeta.Index)
+	})
+
+	t.Run("DirectEventSenderModelErrorAndGuardBranches", func(t *testing.T) {
+		okModel := &seqChatModel{responses: []*schema.Message{
+			schema.AssistantMessage("m1", nil),
+			schema.AssistantMessage("m2", nil),
+			schema.AssistantMessage("m3", nil),
+			schema.AssistantMessage("m4", nil),
+			schema.AssistantMessage("m5", nil),
+		}}
+		w := NewEventSenderModelWrapper().(*typedEventSenderModelWrapper[*schema.Message])
+		wrappedNilMC, err := w.WrapModel(ctx, okModel, nil)
+		require.NoError(t, err)
+
+		// Generate with retry slot but no execCtx: slot.emit must be a safe no-op.
+		slot := &retryGenerateEventSlot{}
+		msg, err := wrappedNilMC.Generate(withRetryGenerateEventSlot(ctx, slot), nil)
+		require.NoError(t, err)
+		assert.Equal(t, "m1", msg.Content)
+		assert.True(t, slot.handled)
+		require.NotNil(t, slot.emit)
+		slot.emit()
+
+		// Generate with retry slot and modifier returning nil.
+		iterNilMod, genNilMod := NewAsyncIteratorPair[*AgentEvent]()
+		wNilMod := NewEventSenderModelWrapper(WithEventModifier(func(_ context.Context, _ *AgentEvent) *AgentEvent { return nil })).(*typedEventSenderModelWrapper[*schema.Message])
+		wrappedNilMod, err := wNilMod.WrapModel(ctx, okModel, nil)
+		require.NoError(t, err)
+		slotNilMod := &retryGenerateEventSlot{}
+		ctxWithGen := withTypedChatModelAgentExecCtx(ctx, &chatModelAgentExecCtx{generator: genNilMod})
+		_, err = wrappedNilMod.Generate(withRetryGenerateEventSlot(ctxWithGen, slotNilMod), nil)
+		require.NoError(t, err)
+		require.NotNil(t, slotNilMod.emit)
+		slotNilMod.emit()
+		genNilMod.Close()
+		assert.Empty(t, collectAllEvents(iterNilMod))
+
+		// Generate with suppressEventSend and no retry slot.
+		suppressedCtx := withTypedChatModelAgentExecCtx(ctx, &chatModelAgentExecCtx{suppressEventSend: true})
+		msg, err = wrappedNilMC.Generate(suppressedCtx, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "m3", msg.Content)
+
+		// Generate and Stream without execCtx/generator return descriptive errors.
+		_, err = wrappedNilMC.Generate(ctx, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "generator is nil when sending event in Generate")
+
+		_, err = wrappedNilMC.Stream(ctx, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "generator is nil when sending event in Stream")
+
+		// Underlying model errors propagate in Generate and Stream.
+		errModel := &failingStreamChatModel{streamErr: errors.New("boom")}
+		wrappedErr, err := w.WrapModel(ctx, errModel, nil)
+		require.NoError(t, err)
+		_, err = wrappedErr.Generate(ctx, nil)
+		require.ErrorContains(t, err, "boom")
+
+		emptySeq := &seqChatModel{}
+		wrappedStreamErr, err := w.WrapModel(ctx, emptySeq, nil)
+		require.NoError(t, err)
+		_, err = wrappedStreamErr.Stream(ctx, nil)
+		require.Error(t, err)
+	})
+
+	t.Run("HandlersToToolMiddlewaresWrapErrors", func(t *testing.T) {
+		wrapErr := errors.New("wrap failed")
+		mws := handlersToToolMiddlewares([]ChatModelAgentMiddleware{
+			&wrapErrorToolHandler{
+				BaseChatModelAgentMiddleware: &BaseChatModelAgentMiddleware{},
+				wrapErr:                      wrapErr,
+			},
+		})
+		require.Len(t, mws, 1)
+		in := &compose.ToolInput{Name: "t", CallID: "c", Arguments: "{}"}
+
+		_, err := mws[0].Invokable(func(context.Context, *compose.ToolInput) (*compose.ToolOutput, error) {
+			return &compose.ToolOutput{Result: "ok"}, nil
+		})(ctx, in)
+		assert.ErrorIs(t, err, wrapErr)
+
+		_, err = mws[0].Streamable(func(context.Context, *compose.ToolInput) (*compose.StreamToolOutput, error) {
+			return &compose.StreamToolOutput{Result: schema.StreamReaderFromArray([]string{"ok"})}, nil
+		})(ctx, in)
+		assert.ErrorIs(t, err, wrapErr)
+
+		_, err = mws[0].EnhancedInvokable(func(context.Context, *compose.ToolInput) (*compose.EnhancedInvokableToolOutput, error) {
+			return &compose.EnhancedInvokableToolOutput{Result: &schema.ToolResult{}}, nil
+		})(ctx, in)
+		assert.ErrorIs(t, err, wrapErr)
+
+		_, err = mws[0].EnhancedStreamable(func(context.Context, *compose.ToolInput) (*compose.EnhancedStreamableToolOutput, error) {
+			return &compose.EnhancedStreamableToolOutput{Result: schema.StreamReaderFromArray([]*schema.ToolResult{})}, nil
+		})(ctx, in)
+		assert.ErrorIs(t, err, wrapErr)
+	})
+
+	t.Run("ToolWrapperEndpointAndConversionErrors", func(t *testing.T) {
+		w := NewEventSenderToolWrapper().(*typedEventSenderToolWrapper[*schema.Message])
+		tCtx := &ToolContext{Name: "t", CallID: "c1"}
+		endErr := errors.New("endpoint failed")
+
+		invEp, err := w.WrapInvokableToolCall(ctx, func(context.Context, string, ...tool.Option) (string, error) {
+			return "", endErr
+		}, tCtx)
+		require.NoError(t, err)
+		_, err = invEp(ctx, "{}")
+		assert.ErrorIs(t, err, endErr)
+
+		strEp, err := w.WrapStreamableToolCall(ctx, func(context.Context, string, ...tool.Option) (*schema.StreamReader[string], error) {
+			return nil, endErr
+		}, tCtx)
+		require.NoError(t, err)
+		_, err = strEp(ctx, "{}")
+		assert.ErrorIs(t, err, endErr)
+
+		enhInvEp, err := w.WrapEnhancedInvokableToolCall(ctx, func(context.Context, *schema.ToolArgument, ...tool.Option) (*schema.ToolResult, error) {
+			return nil, endErr
+		}, tCtx)
+		require.NoError(t, err)
+		_, err = enhInvEp(ctx, &schema.ToolArgument{Text: "{}"})
+		assert.ErrorIs(t, err, endErr)
+
+		enhInvConvertErrEp, err := w.WrapEnhancedInvokableToolCall(ctx, func(context.Context, *schema.ToolArgument, ...tool.Option) (*schema.ToolResult, error) {
+			return &schema.ToolResult{
+				Parts: []schema.ToolOutputPart{{Type: schema.ToolPartType("invalid_part_type")}},
+			}, nil
+		}, tCtx)
+		require.NoError(t, err)
+		_, err = enhInvConvertErrEp(ctx, &schema.ToolArgument{Text: "{}"})
+		require.Error(t, err)
+
+		enhStrEp, err := w.WrapEnhancedStreamableToolCall(ctx, func(context.Context, *schema.ToolArgument, ...tool.Option) (*schema.StreamReader[*schema.ToolResult], error) {
+			return nil, endErr
+		}, tCtx)
+		require.NoError(t, err)
+		_, err = enhStrEp(ctx, &schema.ToolArgument{Text: "{}"})
+		assert.ErrorIs(t, err, endErr)
+	})
+
+	t.Run("StandaloneRetryWrapperShouldRetryFallbackEmit", func(t *testing.T) {
+		iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+		execCtx := withTypedChatModelAgentExecCtx(ctx, &chatModelAgentExecCtx{generator: gen})
+		mockModel := &seqChatModel{responses: []*schema.Message{schema.AssistantMessage("standalone-ok", nil)}}
+		rw := newTypedRetryModelWrapper[*schema.Message](mockModel, &ModelRetryConfig{
+			MaxRetries: 1,
+			ShouldRetry: func(_ context.Context, _ *RetryContext) *RetryDecision {
+				return &RetryDecision{Retry: false}
+			},
+		})
+		out, err := rw.Generate(execCtx, []Message{schema.UserMessage("hi")})
+		gen.Close()
+		require.NoError(t, err)
+		assert.Equal(t, "standalone-ok", out.Content)
+
+		events := collectAllEvents(iter)
+		require.Len(t, events, 1)
+		assert.Equal(t, "standalone-ok", events[0].Output.MessageOutput.Message.Content)
+	})
 }
