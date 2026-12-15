@@ -201,6 +201,21 @@ func TestAliasConflict(t *testing.T) {
 		assert.Contains(t, err.Error(), "conflicting arg alias")
 	})
 
+	t.Run("argument alias shadows a canonical key without a schema", func(t *testing.T) {
+		_, err := NewToolNode(ctx, &ToolsNodeConfig{
+			Tools: []tool.BaseTool{tool1},
+			ToolAliases: map[string]ToolAliasConfig{
+				"search": {
+					ArgumentsAliases: map[string][]string{
+						"query": {"q"},
+						"term":  {"query"},
+					},
+				},
+			},
+		})
+		require.ErrorContains(t, err, "arg alias 'query' conflicts with canonical argument key")
+	})
+
 	t.Run("arg alias conflicts with existing schema property", func(t *testing.T) {
 		searchWithParams := newTool(&schema.ToolInfo{
 			Name: "search",
