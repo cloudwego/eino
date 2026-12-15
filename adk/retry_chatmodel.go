@@ -376,6 +376,24 @@ func (r *typedRetryModelWrapper[M]) generateLegacy(ctx context.Context, input []
 	return zero, &RetryExhaustedError{LastErr: lastErr, TotalRetries: r.config.MaxRetries}
 }
 
+type retryGenerateEventSlotKey struct{}
+
+type retryGenerateEventSlot struct {
+	handled bool
+	emit    func()
+}
+
+func withRetryGenerateEventSlot(ctx context.Context, slot *retryGenerateEventSlot) context.Context {
+	return context.WithValue(ctx, retryGenerateEventSlotKey{}, slot)
+}
+
+func getRetryGenerateEventSlot(ctx context.Context) *retryGenerateEventSlot {
+	if slot, ok := ctx.Value(retryGenerateEventSlotKey{}).(*retryGenerateEventSlot); ok {
+		return slot
+	}
+	return nil
+}
+
 func generateWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx context.Context, input []M, opts ...model.Option) (M, error) {
 	backoffFunc := r.config.BackoffFunc
 	if backoffFunc == nil {
@@ -405,10 +423,12 @@ func generateWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx co
 		// Suppress event sending during Generate: the ShouldRetry callback must decide whether
 		// to accept or reject the result before any event is emitted. If accepted, the event
 		// is sent explicitly below (lines after decision check). If rejected, no event leaks.
+		slot := &retryGenerateEventSlot{}
+		attemptCtx := withRetryGenerateEventSlot(ctx, slot)
 		if execCtx != nil {
 			execCtx.suppressEventSend = true
 		}
-		out, err := r.inner.Generate(ctx, currentInput, currentOpts...)
+		out, err := r.inner.Generate(attemptCtx, currentInput, currentOpts...)
 		if execCtx != nil {
 			execCtx.suppressEventSend = false
 		}
@@ -442,7 +462,11 @@ func generateWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx co
 			if err != nil {
 				return zero, err
 			}
-			if execCtx != nil && execCtx.generator != nil && out != nil {
+			if slot.handled {
+				if slot.emit != nil {
+					slot.emit()
+				}
+			} else if execCtx != nil && execCtx.generator != nil && out != nil {
 				event := typedModelOutputEvent(out, nil)
 				execCtx.send(event)
 			}
