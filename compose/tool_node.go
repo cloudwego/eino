@@ -496,11 +496,10 @@ func (t *toolsTuple) applyAliasConfigs(aliasConfigs map[string]ToolAliasConfig) 
 
 	for _, toolName := range sortedToolNames {
 		aliasConfig := aliasConfigs[toolName]
-		var (
-			toolIdx int
-			exists  bool
-		)
-		if toolIdx, exists = t.indexes[toolName]; !exists {
+		// Earlier iterations may have added aliases to indexes. Only registered
+		// tool names can own an alias configuration.
+		toolIdx, exists := t.indexes[toolName]
+		if !exists || t.canonicalNames[toolIdx] != toolName {
 			continue
 		}
 

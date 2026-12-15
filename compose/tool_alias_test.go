@@ -1176,3 +1176,31 @@ func TestOptionWithToolListAndToolAliases(t *testing.T) {
 		assert.Contains(t, err.Error(), "not found")
 	})
 }
+
+func TestToolAliasConfigRequiresCanonicalTool(t *testing.T) {
+	ctx := context.Background()
+	search := newTool(&schema.ToolInfo{Name: "search"}, func(context.Context, *emptyArgs) (string, error) {
+		return "search result", nil
+	})
+	node, err := NewToolNode(ctx, &ToolsNodeConfig{
+		Tools: []tool.BaseTool{search},
+		ToolAliases: map[string]ToolAliasConfig{
+			"search": {NameAliases: []string{"web"}},
+			"web":    {NameAliases: []string{"browse"}},
+		},
+	})
+	require.NoError(t, err)
+
+	call := func(name string) *schema.Message {
+		return schema.AssistantMessage("", []schema.ToolCall{{
+			ID: "call_1", Function: schema.FunctionCall{Name: name, Arguments: "{}"},
+		}})
+	}
+	// "web" is an alias, not a registered tool. Its config must be skipped.
+	_, err = node.Invoke(ctx, call("browse"))
+	require.ErrorContains(t, err, "not found")
+	out, err := node.Invoke(ctx, call("web"))
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Contains(t, out[0].Content, "search result")
+}
