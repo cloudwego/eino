@@ -580,6 +580,11 @@ func (t *toolsTuple) applyArgsAliases(toolName string, toolIdx int, argumentsAli
 				return fmt.Errorf("tool '%s' has arg alias '%s' that conflicts with existing schema property '%s'",
 					toolName, alias, alias)
 			}
+			// Even without a schema, a canonical key cannot alias another key.
+			// Otherwise remapArgs can move a value twice depending on map order.
+			if _, exists := argumentsAliases[alias]; exists && alias != canonical {
+				return fmt.Errorf("tool '%s': arg alias '%s' conflicts with canonical argument key for the same tool", toolName, alias)
+			}
 			if existingCanonical, conflict := reverseMap[alias]; conflict {
 				return fmt.Errorf("tool '%s' has conflicting arg alias '%s' mapped to both '%s' and '%s'",
 					toolName, alias, existingCanonical, canonical)
