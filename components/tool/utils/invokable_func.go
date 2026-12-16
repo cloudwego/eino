@@ -126,6 +126,10 @@ func goStruct2ParamsOneOf[T any](opts ...Option) (*schema.ParamsOneOf, error) {
 		SchemaModifier: jsonschema.SchemaModifierFn(options.scModifier),
 	}
 
+	if options.nullablePointers {
+		r.SchemaModifier = nullablePointerModifier(options.scModifier)
+	}
+
 	js := r.Reflect(generic.NewInstance[T]())
 	js.Version = ""
 

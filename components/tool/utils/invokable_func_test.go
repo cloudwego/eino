@@ -403,3 +403,81 @@ func TestEnumTag(t *testing.T) {
 	_, err = goStruct2ParamsOneOf[testEnumStruct3]()
 	assert.NoError(t, err)
 }
+
+func TestNullableOptionalPointers(t *testing.T) {
+	type location struct {
+		City    *string `json:"city,omitempty"`
+		Airport *string `json:"airport,omitempty"`
+	}
+	type request struct {
+		Stops       []location `json:"stops"`
+		Destination *location  `json:"destination,omitempty"`
+		ID          *int       `json:"id"`
+		Label       string     `json:"label,omitempty"`
+	}
+	for _, enabled := range []bool{false, true} {
+		var opts []Option
+		if enabled {
+			opts = append(opts, WithNullableOptionalPointers())
+		}
+		params, err := goStruct2ParamsOneOf[request](opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := params.ToJSONSchema()
+		if err != nil {
+			t.Fatal(err)
+		}
+		assert.ElementsMatch(t, []string{"id", "stops"}, s.Required)
+		assert.Equal(t, "integer", s.Properties.Value("id").Type)
+		assert.Equal(t, "string", s.Properties.Value("label").Type)
+		dest := s.Properties.Value("destination")
+		for _, field := range []struct {
+			schema *jsonschema.Schema
+			kind   string
+		}{
+			{dest, "object"},
+			{dest.Properties.Value("city"), "string"},
+			{s.Properties.Value("stops").Items.Properties.Value("airport"), "string"},
+		} {
+			if enabled {
+				assert.Empty(t, field.schema.Type)
+				assert.Equal(t, []string{field.kind, "null"}, field.schema.TypeEnhanced)
+			} else {
+				assert.Equal(t, field.kind, field.schema.Type)
+			}
+		}
+	}
+	lookup, err := InferTool("lookup", "Provide exactly one location", func(ctx context.Context, in location) (string, error) {
+		if (in.City == nil) == (in.Airport == nil) {
+			return "", fmt.Errorf("expected one location")
+		}
+		return "ok", nil
+	}, WithNullableOptionalPointers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	info, err := lookup.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params, err := info.ToJSONSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.JSONEq(t, `{"type":"object","additionalProperties":false,"properties":{
+ "city":{"type":["string","null"]},"airport":{"type":["string","null"]}}}`, string(raw))
+
+	for _, args := range []string{`{"city":"Paris","airport":null}`, `{"city":null,"airport":"CDG"}`} {
+		result, err := lookup.InvokableRun(ctx, args)
+		assert.NoError(t, err)
+		assert.Contains(t, result, "ok")
+	}
+	_, err = lookup.InvokableRun(ctx, `{"city":"Paris","airport":"CDG"}`)
+	assert.Error(t, err)
+}
