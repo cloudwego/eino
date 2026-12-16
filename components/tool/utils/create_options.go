@@ -30,9 +30,10 @@ type UnmarshalArguments func(ctx context.Context, arguments string) (any, error)
 type MarshalOutput func(ctx context.Context, output any) (string, error)
 
 type toolOptions struct {
-	um         UnmarshalArguments
-	m          MarshalOutput
-	scModifier SchemaModifierFn
+	um               UnmarshalArguments
+	m                MarshalOutput
+	scModifier       SchemaModifierFn
+	nullablePointers bool
 }
 
 // Option is the option func for the tool.
@@ -79,4 +80,40 @@ func getToolOptions(opt ...Option) *toolOptions {
 		o(opts)
 	}
 	return opts
+}
+
+// WithNullableOptionalPointers allows null for optional pointer fields in
+// inferred tool parameters. Use it when a provider requires every property
+// and the handler treats null like omission. It leaves required lists,
+// enums and custom union types unchanged. It does not enable strict mode.
+func WithNullableOptionalPointers() Option {
+	return func(o *toolOptions) { o.nullablePointers = true }
+}
+
+// The reflector reports field types before the containing object has its
+// final required list. Keep pointer identity until the object is complete.
+func nullablePointerModifier(modify SchemaModifierFn) jsonschema.SchemaModifierFn {
+	pointers := make(map[*jsonschema.Schema]bool)
+	return func(name string, t reflect.Type, tag reflect.StructTag, s *jsonschema.Schema) {
+		if modify != nil {
+			modify(name, t, tag, s)
+		}
+		if t != nil && t.Kind() == reflect.Ptr {
+			pointers[s] = true
+		}
+		if s.Properties == nil {
+			return
+		}
+		for _, key := range s.Required {
+			delete(pointers, s.Properties.Value(key))
+		}
+		for pair := s.Properties.Oldest(); pair != nil; pair = pair.Next() {
+			field := pair.Value
+			if !pointers[field] || field.Type == "" || field.Type == "null" || len(field.TypeEnhanced) > 0 || len(field.Enum) > 0 || field.Const != nil || len(field.OneOf)+len(field.AnyOf)+len(field.AllOf) > 0 {
+				continue
+			}
+			field.TypeEnhanced = []string{field.Type, "null"}
+			field.Type = ""
+		}
+	}
 }
