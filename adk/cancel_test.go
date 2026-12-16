@@ -3615,3 +3615,126 @@ func TestBuildCancelFunc_CASFailStateDone(t *testing.T) {
 		t.Log("CAS race path not triggered (L743 remains a theoretical race edge)")
 	}
 }
+
+type staticAgenticModel struct {
+	resp *schema.AgenticMessage
+}
+
+func (m *staticAgenticModel) Generate(_ context.Context, _ []*schema.AgenticMessage, _ ...model.Option) (*schema.AgenticMessage, error) {
+	return m.resp, nil
+}
+
+func (m *staticAgenticModel) Stream(ctx context.Context, input []*schema.AgenticMessage, opts ...model.Option) (*schema.StreamReader[*schema.AgenticMessage], error) {
+	return schema.StreamReaderFromArray([]*schema.AgenticMessage{m.resp}), nil
+}
+
+func TestChatModelAgent_ConcurrentRunNoReactConfigRace(t *testing.T) {
+	ctx := context.Background()
+	st := newSlowTool("dummy_tool", 0, "ok")
+	mdl := &cancelTestChatModel{
+		delayNs: 0,
+		response: &schema.Message{
+			Role:    schema.Assistant,
+			Content: "done",
+		},
+		startedChan: make(chan struct{}, 64),
+		doneChan:    make(chan struct{}, 64),
+	}
+
+	agent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name:        "concurrent_react_agent",
+		Description: "tests concurrent ReAct runs on a shared ChatModelAgent",
+		Model:       mdl,
+		ToolsConfig: ToolsConfig{
+			ToolsNodeConfig: compose.ToolsNodeConfig{
+				Tools: []tool.BaseTool{st},
+			},
+		},
+	})
+	assert.NoError(t, err)
+
+	runner := NewRunner(ctx, RunnerConfig{Agent: agent})
+
+	const workers = 16
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		withCancel := i%2 == 0
+		go func(useCancel bool) {
+			defer wg.Done()
+			<-start
+			var iter *AsyncIterator[*AgentEvent]
+			if useCancel {
+				cancelOpt, _ := WithCancel()
+				iter = runner.Run(ctx, []Message{schema.UserMessage("hi")}, cancelOpt)
+			} else {
+				iter = runner.Run(ctx, []Message{schema.UserMessage("hi")})
+			}
+			for {
+				ev, ok := iter.Next()
+				if !ok {
+					break
+				}
+				assert.NoError(t, ev.Err)
+			}
+		}(withCancel)
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestAgenticChatModelAgent_ConcurrentRunNoReactConfigRace(t *testing.T) {
+	ctx := context.Background()
+	mdl := &staticAgenticModel{
+		resp: &schema.AgenticMessage{
+			Role: schema.AgenticRoleTypeAssistant,
+			ContentBlocks: []*schema.ContentBlock{
+				{
+					Type:             schema.ContentBlockTypeAssistantGenText,
+					AssistantGenText: &schema.AssistantGenText{Text: "done"},
+				},
+			},
+		},
+	}
+
+	agent := newAgenticAgent(t, ctx, mdl, []tool.BaseTool{&agenticEchoTool{name: "echo"}})
+	runner := NewTypedRunner(TypedRunnerConfig[*schema.AgenticMessage]{Agent: agent})
+
+	const workers = 16
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		withCancel := i%2 == 0
+		go func(useCancel bool) {
+			defer wg.Done()
+			<-start
+			userMsg := &schema.AgenticMessage{
+				Role: schema.AgenticRoleTypeUser,
+				ContentBlocks: []*schema.ContentBlock{
+					{
+						Type:          schema.ContentBlockTypeUserInputText,
+						UserInputText: &schema.UserInputText{Text: "hi"},
+					},
+				},
+			}
+			var iter *AsyncIterator[*TypedAgentEvent[*schema.AgenticMessage]]
+			if useCancel {
+				cancelOpt, _ := WithCancel()
+				iter = runner.Run(ctx, []*schema.AgenticMessage{userMsg}, cancelOpt)
+			} else {
+				iter = runner.Run(ctx, []*schema.AgenticMessage{userMsg})
+			}
+			for {
+				ev, ok := iter.Next()
+				if !ok {
+					break
+				}
+				assert.NoError(t, ev.Err)
+			}
+		}(withCancel)
+	}
+	close(start)
+	wg.Wait()
+}
