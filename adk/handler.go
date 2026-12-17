@@ -312,16 +312,25 @@ func (b *TypedBaseChatModelAgentMiddleware[M]) AfterModelRewriteState(ctx contex
 	return ctx, state, nil
 }
 
+type runLocalState interface {
+	getExtra() map[string]any
+	setExtra(extra map[string]any)
+}
+
+func (s *typedState[M]) getExtra() map[string]any {
+	return s.Extra
+}
+
+func (s *typedState[M]) setExtra(extra map[string]any) {
+	s.Extra = extra
+}
+
 func processTypedState(ctx context.Context, fn func(extra map[string]any) map[string]any) error {
-	runCtx := getRunCtx(ctx)
-	if runCtx != nil && runCtx.AgenticRootInput != nil {
-		return compose.ProcessState(ctx, func(_ context.Context, st *typedState[*schema.AgenticMessage]) error {
-			st.Extra = fn(st.Extra)
-			return nil
-		})
-	}
-	return compose.ProcessState(ctx, func(_ context.Context, st *typedState[*schema.Message]) error {
-		st.Extra = fn(st.Extra)
+	// Resolve the nearest agent state, including when nested agents use
+	// different message types. ProcessState serializes concurrent requests
+	// under the state lock.
+	return compose.ProcessState(ctx, func(_ context.Context, st runLocalState) error {
+		st.setExtra(fn(st.getExtra()))
 		return nil
 	})
 }
@@ -335,6 +344,10 @@ func processTypedState(ctx context.Context, fn func(extra map[string]any) map[st
 //
 // This function can only be called from within a ChatModelAgentMiddleware during agent execution.
 // Returns an error if called outside of an agent execution context.
+//
+// Each call is atomic, but a GetRunLocalValue followed by a separate SetRunLocalValue is not
+// atomic across the two calls. Use UpdateRunLocalValue when multiple goroutines (for example,
+// parallel tool calls) may read and modify the same key.
 func SetRunLocalValue(ctx context.Context, key string, value any) error {
 	if err := checkGobEncodability(key, value); err != nil {
 		return err
@@ -363,6 +376,9 @@ func SetRunLocalValue(ctx context.Context, key string, value any) error {
 //
 // This function can only be called from within a ChatModelAgentMiddleware during agent execution.
 // Returns the value and true if found, or nil and false if not found or if called outside of an agent execution context.
+//
+// The returned value is a snapshot and may become stale immediately if another goroutine modifies
+// the same key. Use UpdateRunLocalValue to perform an atomic read-modify-write.
 func GetRunLocalValue(ctx context.Context, key string) (any, bool, error) {
 	var val any
 	var found bool
@@ -391,6 +407,54 @@ func DeleteRunLocalValue(ctx context.Context, key string) error {
 	})
 	if err != nil {
 		return fmt.Errorf("DeleteRunLocalValue failed: must be called within a ChatModelAgent Run() or Resume() execution context: %w", err)
+	}
+	return nil
+}
+
+// UpdateRunLocalValue atomically reads the current value of key and replaces it with the value
+// returned by fn. The agent state lock is held for the entire read-modify-write, so concurrent
+// updates to the same run-local state do not lose updates.
+//
+// fn receives the current value and whether the key exists. If fn returns an error, or the new
+// value is not gob-serializable (the same requirement as SetRunLocalValue), the existing value is
+// left unchanged and the error is returned.
+//
+// fn is called while the agent state lock is held. It must not call UpdateRunLocalValue,
+// GetRunLocalValue, SetRunLocalValue, DeleteRunLocalValue, or compose.ProcessState for the same
+// agent state, because the lock is not reentrant and doing so will deadlock.
+//
+// This function can only be called from within a ChatModelAgentMiddleware during agent execution.
+// Returns an error if called outside of an agent execution context.
+func UpdateRunLocalValue(ctx context.Context, key string, fn func(old any, found bool) (any, error)) error {
+	var fnErr error
+	err := processTypedState(ctx, func(extra map[string]any) map[string]any {
+		var old any
+		var found bool
+		if extra != nil {
+			old, found = extra[key]
+		}
+
+		newValue, err := fn(old, found)
+		if err != nil {
+			fnErr = err
+			return extra
+		}
+		if err := checkGobEncodability(key, newValue); err != nil {
+			fnErr = err
+			return extra
+		}
+
+		if extra == nil {
+			extra = make(map[string]any)
+		}
+		extra[key] = newValue
+		return extra
+	})
+	if err != nil {
+		return fmt.Errorf("UpdateRunLocalValue failed: must be called within a ChatModelAgent Run() or Resume() execution context: %w", err)
+	}
+	if fnErr != nil {
+		return fnErr
 	}
 	return nil
 }
