@@ -1448,6 +1448,73 @@ func TestFormatMultiContent(t *testing.T) {
 		}
 	})
 
+	t.Run("should not mutate template media URLs and should re-render with different vars", func(t *testing.T) {
+		in := []ChatMessagePart{
+			{Type: ChatMessagePartTypeImageURL, ImageURL: &ChatMessageImageURL{URL: "https://example.com/{name}.png"}},
+			{Type: ChatMessagePartTypeAudioURL, AudioURL: &ChatMessageAudioURL{URL: "http://audio/{name}.wav"}},
+			{Type: ChatMessagePartTypeVideoURL, VideoURL: &ChatMessageVideoURL{URL: "http://video/{name}.mp4"}},
+			{Type: ChatMessagePartTypeFileURL, FileURL: &ChatMessageFileURL{URL: "http://file/{name}.txt"}},
+		}
+
+		out1, err := formatMultiContent(in, map[string]any{"name": "first"}, FString)
+		assert.NoError(t, err)
+		if assert.Len(t, out1, len(in)) {
+			assert.Equal(t, "https://example.com/first.png", out1[0].ImageURL.URL)
+			assert.Equal(t, "http://audio/first.wav", out1[1].AudioURL.URL)
+			assert.Equal(t, "http://video/first.mp4", out1[2].VideoURL.URL)
+			assert.Equal(t, "http://file/first.txt", out1[3].FileURL.URL)
+		}
+
+		assert.Equal(t, "https://example.com/{name}.png", in[0].ImageURL.URL)
+		assert.Equal(t, "http://audio/{name}.wav", in[1].AudioURL.URL)
+		assert.Equal(t, "http://video/{name}.mp4", in[2].VideoURL.URL)
+		assert.Equal(t, "http://file/{name}.txt", in[3].FileURL.URL)
+
+		out2, err := formatMultiContent(in, map[string]any{"name": "second"}, FString)
+		assert.NoError(t, err)
+		if assert.Len(t, out2, len(in)) {
+			assert.Equal(t, "https://example.com/second.png", out2[0].ImageURL.URL)
+			assert.Equal(t, "http://audio/second.wav", out2[1].AudioURL.URL)
+			assert.Equal(t, "http://video/second.mp4", out2[2].VideoURL.URL)
+			assert.Equal(t, "http://file/second.txt", out2[3].FileURL.URL)
+		}
+	})
+
+	t.Run("Message.Format should not mutate template media URLs", func(t *testing.T) {
+		msg := &Message{
+			Role: User,
+			MultiContent: []ChatMessagePart{
+				{Type: ChatMessagePartTypeImageURL, ImageURL: &ChatMessageImageURL{URL: "https://example.com/{name}.png"}},
+				{Type: ChatMessagePartTypeAudioURL, AudioURL: &ChatMessageAudioURL{URL: "http://audio/{name}.wav"}},
+				{Type: ChatMessagePartTypeVideoURL, VideoURL: &ChatMessageVideoURL{URL: "http://video/{name}.mp4"}},
+				{Type: ChatMessagePartTypeFileURL, FileURL: &ChatMessageFileURL{URL: "http://file/{name}.txt"}},
+			},
+		}
+
+		msgs1, err := msg.Format(context.Background(), map[string]any{"name": "first"}, FString)
+		assert.NoError(t, err)
+		if assert.Len(t, msgs1, 1) && assert.Len(t, msgs1[0].MultiContent, 4) {
+			assert.Equal(t, "https://example.com/first.png", msgs1[0].MultiContent[0].ImageURL.URL)
+			assert.Equal(t, "http://audio/first.wav", msgs1[0].MultiContent[1].AudioURL.URL)
+			assert.Equal(t, "http://video/first.mp4", msgs1[0].MultiContent[2].VideoURL.URL)
+			assert.Equal(t, "http://file/first.txt", msgs1[0].MultiContent[3].FileURL.URL)
+		}
+
+		assert.Equal(t, "https://example.com/{name}.png", msg.MultiContent[0].ImageURL.URL)
+		assert.Equal(t, "http://audio/{name}.wav", msg.MultiContent[1].AudioURL.URL)
+		assert.Equal(t, "http://video/{name}.mp4", msg.MultiContent[2].VideoURL.URL)
+		assert.Equal(t, "http://file/{name}.txt", msg.MultiContent[3].FileURL.URL)
+
+		msgs2, err := msg.Format(context.Background(), map[string]any{"name": "second"}, FString)
+		assert.NoError(t, err)
+		if assert.Len(t, msgs2, 1) && assert.Len(t, msgs2[0].MultiContent, 4) {
+			assert.Equal(t, "https://example.com/second.png", msgs2[0].MultiContent[0].ImageURL.URL)
+			assert.Equal(t, "http://audio/second.wav", msgs2[0].MultiContent[1].AudioURL.URL)
+			assert.Equal(t, "http://video/second.mp4", msgs2[0].MultiContent[2].VideoURL.URL)
+			assert.Equal(t, "http://file/second.txt", msgs2[0].MultiContent[3].FileURL.URL)
+		}
+	})
+
 	t.Run("nil nested pointer should be skipped", func(t *testing.T) {
 		in := []ChatMessagePart{
 			{Type: ChatMessagePartTypeImageURL, ImageURL: nil},
