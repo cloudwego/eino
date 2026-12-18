@@ -721,7 +721,9 @@ func formatMultiContent(multiContent []ChatMessagePart, vs map[string]any, forma
 			if err != nil {
 				return nil, err
 			}
-			copiedMC[i].ImageURL.URL = url
+			media := *mc.ImageURL
+			media.URL = url
+			copiedMC[i].ImageURL = &media
 		case ChatMessagePartTypeAudioURL:
 			if mc.AudioURL == nil {
 				continue
@@ -730,7 +732,9 @@ func formatMultiContent(multiContent []ChatMessagePart, vs map[string]any, forma
 			if err != nil {
 				return nil, err
 			}
-			copiedMC[i].AudioURL.URL = url
+			media := *mc.AudioURL
+			media.URL = url
+			copiedMC[i].AudioURL = &media
 		case ChatMessagePartTypeVideoURL:
 			if mc.VideoURL == nil {
 				continue
@@ -739,7 +743,9 @@ func formatMultiContent(multiContent []ChatMessagePart, vs map[string]any, forma
 			if err != nil {
 				return nil, err
 			}
-			copiedMC[i].VideoURL.URL = url
+			media := *mc.VideoURL
+			media.URL = url
+			copiedMC[i].VideoURL = &media
 		case ChatMessagePartTypeFileURL:
 			if mc.FileURL == nil {
 				continue
@@ -748,7 +754,9 @@ func formatMultiContent(multiContent []ChatMessagePart, vs map[string]any, forma
 			if err != nil {
 				return nil, err
 			}
-			copiedMC[i].FileURL.URL = url
+			media := *mc.FileURL
+			media.URL = url
+			copiedMC[i].FileURL = &media
 		}
 	}
 
