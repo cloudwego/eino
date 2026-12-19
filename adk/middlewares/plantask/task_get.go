@@ -92,6 +92,9 @@ func (t *taskGetTool) InvokableRun(ctx context.Context, argumentsInJSON string, 
 	if err != nil {
 		return "", fmt.Errorf("%s get Task #%s failed, err: %w", TaskGetToolName, params.TaskID, err)
 	}
+	if taskData.Status == taskStatusDeleted {
+		return "", fmt.Errorf("%s get Task #%s failed: task is deleted", TaskGetToolName, params.TaskID)
+	}
 
 	var result strings.Builder
 	result.WriteString(fmt.Sprintf("Task #%s: %s\n", taskData.ID, taskData.Subject))

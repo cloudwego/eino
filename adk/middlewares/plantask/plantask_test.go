@@ -18,6 +18,8 @@ package plantask
 
 import (
 	"context"
+	"fmt"
+	"github.com/cloudwego/eino/adk/filesystem"
 	"sync"
 	"testing"
 
@@ -134,4 +136,74 @@ func TestNewTypedAgenticMessage(t *testing.T) {
 	assert.NotNil(t, mw)
 
 	var _ adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage] = mw
+}
+
+func TestSharedBoardConcurrentTaskCreateNoCollision(t *testing.T) {
+	ctx := context.Background()
+	backend := filesystem.NewInMemoryBackend()
+
+	m1, err := New(ctx, &Config{Backend: backend, BaseDir: "/tmp/shared_tasks"})
+	assert.NoError(t, err)
+	m2, err := New(ctx, &Config{Backend: backend, BaseDir: "/tmp/shared_tasks/"})
+	assert.NoError(t, err)
+
+	_, runCtx1, err := m1.(*typedMiddleware[*schema.Message]).BeforeAgent(ctx, &adk.ChatModelAgentContext{})
+	assert.NoError(t, err)
+	_, runCtx2, err := m2.(*typedMiddleware[*schema.Message]).BeforeAgent(ctx, &adk.ChatModelAgentContext{})
+	assert.NoError(t, err)
+
+	create1 := runCtx1.Tools[0].(tool.InvokableTool)
+	create2 := runCtx2.Tools[0].(tool.InvokableTool)
+	listTool := runCtx1.Tools[3].(tool.InvokableTool)
+
+	const workers = 10
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			c := create1
+			if idx%2 == 1 {
+				c = create2
+			}
+			_, runErr := c.InvokableRun(ctx, fmt.Sprintf(`{"subject": "Task %d", "description": "desc"}`, idx))
+			assert.NoError(t, runErr)
+		}(i)
+	}
+	wg.Wait()
+
+	listOut, err := listTool.InvokableRun(ctx, `{}`)
+	assert.NoError(t, err)
+	for i := 1; i <= workers; i++ {
+		assert.Contains(t, listOut, fmt.Sprintf("#%d [pending]", i))
+	}
+}
+
+func TestFilesystemInMemoryBackendSoftDelete(t *testing.T) {
+	ctx := context.Background()
+	backend := filesystem.NewInMemoryBackend()
+
+	m, err := New(ctx, &Config{Backend: backend, BaseDir: "/tmp/fs_tasks"})
+	assert.NoError(t, err)
+
+	_, runCtx, err := m.(*typedMiddleware[*schema.Message]).BeforeAgent(ctx, &adk.ChatModelAgentContext{})
+	assert.NoError(t, err)
+
+	createTool := runCtx.Tools[0].(tool.InvokableTool)
+	getTool := runCtx.Tools[1].(tool.InvokableTool)
+	updateTool := runCtx.Tools[2].(tool.InvokableTool)
+	listTool := runCtx.Tools[3].(tool.InvokableTool)
+
+	_, err = createTool.InvokableRun(ctx, `{"subject": "Temp Task", "description": "to be deleted"}`)
+	assert.NoError(t, err)
+
+	_, err = updateTool.InvokableRun(ctx, `{"taskId": "1", "status": "deleted"}`)
+	assert.NoError(t, err)
+
+	_, err = getTool.InvokableRun(ctx, `{"taskId": "1"}`)
+	assert.Error(t, err)
+
+	listOut, err := listTool.InvokableRun(ctx, `{}`)
+	assert.NoError(t, err)
+	assert.NotContains(t, listOut, "Temp Task")
 }

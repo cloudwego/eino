@@ -18,6 +18,7 @@ package plantask
 
 import (
 	"context"
+	"github.com/bytedance/sonic"
 	"regexp"
 
 	"github.com/cloudwego/eino/adk/middlewares/filesystem"
@@ -68,8 +69,27 @@ type Backend interface {
 	Read(ctx context.Context, req *ReadRequest) (*filesystem.FileContent, error)
 	// Write writes content to a file, creating it if it doesn't exist.
 	Write(ctx context.Context, req *WriteRequest) error
-	// Delete removes a file from storage.
+}
+
+type fileDeleter interface {
 	Delete(ctx context.Context, req *DeleteRequest) error
+}
+
+func deleteTaskFile(ctx context.Context, backend Backend, filePath, taskID string) error {
+	if deleter, ok := backend.(fileDeleter); ok {
+		return deleter.Delete(ctx, &DeleteRequest{FilePath: filePath})
+	}
+	content, err := sonic.MarshalString(&task{
+		ID:     taskID,
+		Status: taskStatusDeleted,
+	})
+	if err != nil {
+		return err
+	}
+	return backend.Write(ctx, &WriteRequest{
+		FilePath: filePath,
+		Content:  content,
+	})
 }
 
 func isValidTaskID(taskID string) bool {

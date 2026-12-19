@@ -140,10 +140,7 @@ func (t *taskUpdateTool) InvokableRun(ctx context.Context, argumentsInJSON strin
 		if removeErr := t.removeTaskFromDependencies(ctx, params.TaskID); removeErr != nil {
 			return "", fmt.Errorf("%s remove Task #%s from dependencies failed, err: %w", TaskUpdateToolName, params.TaskID, removeErr)
 		}
-
-		err = t.Backend.Delete(ctx, &DeleteRequest{
-			FilePath: taskFilePath,
-		})
+		err = deleteTaskFile(ctx, t.Backend, taskFilePath, "")
 		if err != nil {
 			return "", fmt.Errorf("%s delete Task #%s failed, err: %w", TaskUpdateToolName, params.TaskID, err)
 		}
@@ -400,9 +397,7 @@ func (t *taskUpdateTool) checkIfNeedDeleteAllTasks(ctx context.Context) error {
 	}
 
 	for _, task := range tasks {
-		err := t.Backend.Delete(ctx, &DeleteRequest{
-			FilePath: filepath.Join(t.BaseDir, task.ID+".json"),
-		})
+		err = deleteTaskFile(ctx, t.Backend, filepath.Join(t.BaseDir, task.ID+".json"), "")
 		if err != nil {
 			return err
 		}

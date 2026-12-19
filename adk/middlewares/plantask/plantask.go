@@ -19,6 +19,8 @@ package plantask
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/cloudwego/eino/adk"
@@ -30,6 +32,8 @@ type Config struct {
 	Backend Backend
 	BaseDir string
 }
+
+var boardLocks sync.Map
 
 // NewTyped creates a new plantask middleware that provides task management tools for agents.
 // It adds TaskCreate, TaskGet, TaskUpdate, and TaskList tools to the agent's tool set,
@@ -46,8 +50,9 @@ func NewTyped[M adk.MessageType](_ context.Context, config *Config) (adk.TypedCh
 	if config.BaseDir == "" {
 		return nil, fmt.Errorf("baseDir is required")
 	}
-
-	return &typedMiddleware[M]{backend: config.Backend, baseDir: config.BaseDir}, nil
+	m := &typedMiddleware[M]{backend: config.Backend, baseDir: config.BaseDir}
+	m.lock = m.getBoardLock()
+	return m, nil
 }
 
 // New creates a new plantask middleware that provides task management tools for agents.
@@ -61,6 +66,17 @@ type typedMiddleware[M adk.MessageType] struct {
 	*adk.TypedBaseChatModelAgentMiddleware[M]
 	backend Backend
 	baseDir string
+	lock    *sync.Mutex
+}
+
+func (m *typedMiddleware[M]) getBoardLock() *sync.Mutex {
+	key := Config{
+		Backend: m.backend,
+		BaseDir: filepath.Clean(m.baseDir),
+	}
+	actual, _ := boardLocks.LoadOrStore(key, &sync.Mutex{})
+	return actual.(*sync.Mutex)
+
 }
 
 func (m *typedMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
@@ -69,13 +85,21 @@ func (m *typedMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *adk.ChatMo
 	}
 
 	nRunCtx := *runCtx
-	lock := sync.Mutex{}
 	nRunCtx.Tools = append(nRunCtx.Tools,
-		newTaskCreateTool(m.backend, m.baseDir, &lock),
-		newTaskGetTool(m.backend, m.baseDir, &lock),
-		newTaskUpdateTool(m.backend, m.baseDir, &lock),
-		newTaskListTool(m.backend, m.baseDir, &lock),
+		newTaskCreateTool(m.backend, m.baseDir, m.lock),
+		newTaskGetTool(m.backend, m.baseDir, m.lock),
+		newTaskUpdateTool(m.backend, m.baseDir, m.lock),
+		newTaskListTool(m.backend, m.baseDir, m.lock),
 	)
 
 	return ctx, &nRunCtx, nil
+}
+
+func resolveTaskFilePath(baseDir, filePath string) string {
+	cleanBase := filepath.Clean(baseDir)
+	cleanPath := filepath.Clean(filePath)
+	if strings.HasPrefix(cleanPath, cleanBase+string(filepath.Separator)) {
+		return filePath
+	}
+	return filepath.Join(baseDir, filepath.Base(filePath))
 }
