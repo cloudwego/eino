@@ -869,6 +869,8 @@ type toolCallTask struct {
 	name                       string
 	arg                        string
 	callID                     string
+	callIndex                  int
+	callTotal                  int
 	useEnhanced                bool
 
 	// out
@@ -966,6 +968,8 @@ func (tn *ToolsNode) genToolCallTasks(ctx context.Context, tuple *toolsTuple,
 				toolCallTasks[i].arg = args
 			}
 		}
+		toolCallTasks[i].callIndex = i
+		toolCallTasks[i].callTotal = n
 	}
 
 	return toolCallTasks, nil
@@ -1005,7 +1009,7 @@ func runToolCallTaskByInvoke(ctx context.Context, task *toolCallTask, opts ...to
 		Component: task.meta.component,
 	})
 
-	ctx = setToolCallInfo(ctx, &toolCallInfo{toolCallID: task.callID})
+	ctx = setToolCallInfo(ctx, task)
 	ctx = appendToolAddressSegment(ctx, task.name, task.callID)
 
 	if task.useEnhanced {
@@ -1044,7 +1048,7 @@ func runToolCallTaskByStream(ctx context.Context, task *toolCallTask, opts ...to
 		Component: task.meta.component,
 	})
 
-	ctx = setToolCallInfo(ctx, &toolCallInfo{toolCallID: task.callID})
+	ctx = setToolCallInfo(ctx, task)
 	ctx = appendToolAddressSegment(ctx, task.name, task.callID)
 
 	if task.useEnhanced {
@@ -1465,25 +1469,34 @@ func getToolsNodeOptions(opts ...ToolsNodeOption) *toolsNodeOptions {
 }
 
 type toolCallInfoKey struct{}
-type toolCallInfo struct {
-	toolCallID string
+
+// ToolCallInfo describes a tool call in a [ToolsNode] batch.
+type ToolCallInfo struct {
+	// CallID is the model-provided ID. It may be empty or repeated.
+	CallID string
+	// Index is the zero-based position in the assistant message's ToolCalls slice.
+	Index int
+	// Total is the original batch size, including calls skipped on resume.
+	Total int
 }
 
-func setToolCallInfo(ctx context.Context, toolCallInfo *toolCallInfo) context.Context {
-	return context.WithValue(ctx, toolCallInfoKey{}, toolCallInfo)
+func setToolCallInfo(ctx context.Context, task *toolCallTask) context.Context {
+	return context.WithValue(ctx, toolCallInfoKey{}, ToolCallInfo{
+		CallID: task.callID,
+		Index:  task.callIndex,
+		Total:  task.callTotal,
+	})
 }
 
-// GetToolCallID gets the current tool call id from the context.
+// GetToolCallInfo returns the current [ToolsNode] call's ID and batch position.
+// Outside a tool call it returns the zero value and false.
+func GetToolCallInfo(ctx context.Context) (ToolCallInfo, bool) {
+	info, ok := ctx.Value(toolCallInfoKey{}).(ToolCallInfo)
+	return info, ok
+}
+
+// GetToolCallID returns the current tool call ID, or an empty string if absent.
 func GetToolCallID(ctx context.Context) string {
-	v := ctx.Value(toolCallInfoKey{})
-	if v == nil {
-		return ""
-	}
-
-	info, ok := v.(*toolCallInfo)
-	if !ok {
-		return ""
-	}
-
-	return info.toolCallID
+	info, _ := GetToolCallInfo(ctx)
+	return info.CallID
 }
