@@ -681,6 +681,59 @@ func (m *mockTool) StreamableRun(ctx context.Context, argumentsInJSON string, op
 	return sr, nil
 }
 
+func TestGetToolCallInfo(t *testing.T) {
+	ctx := context.Background()
+	info, ok := GetToolCallInfo(ctx)
+	assert.False(t, ok)
+	assert.Equal(t, ToolCallInfo{}, info)
+	assert.Empty(t, GetToolCallID(ctx))
+
+	call := schema.ToolCall{ID: "same", Function: schema.FunctionCall{Name: "lookup", Arguments: "{}"}}
+	input := schema.AssistantMessage("", []schema.ToolCall{
+		call,
+		call,
+		{Function: schema.FunctionCall{Name: "unknown"}},
+	})
+
+	for _, sequential := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sequential=%t", sequential), func(t *testing.T) {
+			lookup := newTool(&schema.ToolInfo{Name: "lookup"}, func(ctx context.Context, _ *struct{}) (int, error) {
+				info, ok := GetToolCallInfo(ctx)
+				assert.True(t, ok)
+				assert.Equal(t, "same", info.CallID)
+				assert.Equal(t, info.CallID, GetToolCallID(ctx))
+				assert.Equal(t, 3, info.Total)
+				return info.Index, nil
+			})
+			tn, err := NewToolNode(ctx, &ToolsNodeConfig{
+				Tools:               []tool.BaseTool{lookup},
+				ExecuteSequentially: sequential,
+				UnknownToolsHandler: func(ctx context.Context, _, _ string) (string, error) {
+					info, ok := GetToolCallInfo(ctx)
+					assert.True(t, ok)
+					assert.Equal(t, ToolCallInfo{Index: 2, Total: 3}, info)
+					assert.Empty(t, GetToolCallID(ctx))
+					return "unknown", nil
+				},
+			})
+			require.NoError(t, err)
+
+			messages, err := tn.Invoke(ctx, input)
+			require.NoError(t, err)
+			require.Len(t, messages, 3)
+			assert.Equal(t, "0", messages[0].Content)
+			assert.Equal(t, "1", messages[1].Content)
+			assert.Equal(t, "unknown", messages[2].Content)
+
+			stream, err := tn.Stream(ctx, input)
+			require.NoError(t, err)
+			streamed, err := concatStreamReader(stream)
+			require.NoError(t, err)
+			assert.Equal(t, messages, streamed)
+		})
+	}
+}
+
 func TestUnknownTool(t *testing.T) {
 	ctx := context.Background()
 	tn, err := NewToolNode(ctx, &ToolsNodeConfig{
@@ -790,7 +843,7 @@ func TestToolRerun(t *testing.T) {
 	}))
 	ctx := context.Background()
 	tn, err := NewToolNode(ctx, &ToolsNodeConfig{
-		Tools: []tool.BaseTool{&myTool1{}, &myTool2{}, &myTool3{t: t}, &myTool4{t: t}},
+		Tools: []tool.BaseTool{&myTool1{}, &myTool2{t: t}, &myTool3{t: t}, &myTool4{t: t}},
 	})
 	assert.NoError(t, err)
 	assert.NoError(t, g.AddToolsNode("tool node", tn))
@@ -919,6 +972,7 @@ func (m *myTool1) InvokableRun(ctx context.Context, argumentsInJSON string, opts
 }
 
 type myTool2 struct {
+	t     *testing.T
 	times uint
 }
 
@@ -927,6 +981,10 @@ func (m *myTool2) Info(ctx context.Context) (*schema.ToolInfo, error) {
 }
 
 func (m *myTool2) StreamableRun(ctx context.Context, argumentsInJSON string, opts ...tool.Option) (*schema.StreamReader[string], error) {
+	// Completed calls still occupy their original positions on resume.
+	info, ok := GetToolCallInfo(ctx)
+	assert.True(m.t, ok)
+	assert.Equal(m.t, ToolCallInfo{CallID: "2", Index: 3, Total: 4}, info)
 	if m.times == 0 {
 		m.times++
 		return nil, tool.Interrupt(ctx, "tool2 rerun extra")
