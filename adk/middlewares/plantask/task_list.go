@@ -64,6 +64,7 @@ func listTasks(ctx context.Context, backend Backend, baseDir string) ([]*task, e
 
 	var tasks []*task
 	for _, file := range files {
+
 		fileName := filepath.Base(file.Path)
 		if !strings.HasSuffix(fileName, ".json") {
 			continue
@@ -75,7 +76,7 @@ func listTasks(ctx context.Context, backend Backend, baseDir string) ([]*task, e
 		}
 
 		content, err := backend.Read(ctx, &ReadRequest{
-			FilePath: file.Path,
+			FilePath: resolveTaskFilePath(baseDir, file.Path),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("%s read task file %s failed, err: %w", TaskListToolName, file.Path, err)
@@ -85,6 +86,9 @@ func listTasks(ctx context.Context, backend Backend, baseDir string) ([]*task, e
 		err = sonic.UnmarshalString(content.Content, taskData)
 		if err != nil {
 			return nil, fmt.Errorf("%s parse task file %s failed, err: %w", TaskListToolName, file.Path, err)
+		}
+		if taskData.Status == taskStatusDeleted {
+			continue
 		}
 
 		tasks = append(tasks, taskData)
