@@ -19,6 +19,7 @@ package adk
 import (
 	"context"
 	"fmt"
+	"github.com/eino-contrib/jsonschema"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1237,5 +1238,125 @@ func TestCrossTypeAgentToolGracefulError(t *testing.T) {
 	} else {
 		assert.Contains(t, capturedErr.Error(), "cross-message-type",
 			"Error should mention cross-message-type incompatibility")
+	}
+}
+
+func TestAgentTool_WithAgentInputSchema_Validation(t *testing.T) {
+	ctx := context.Background()
+
+	paramsSchema := schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
+		"task": {
+			Type:     schema.String,
+			Required: true,
+		},
+		"priority": {
+			Type: schema.String,
+			Enum: []string{"low", "medium", "high"},
+		},
+		"retries": {
+			Type: schema.Integer,
+		},
+		"tags": {
+			Type:     schema.Array,
+			ElemInfo: &schema.ParameterInfo{Type: schema.String},
+		},
+		"target": {
+			Type: schema.Object,
+			SubParams: map[string]*schema.ParameterInfo{
+				"file": {Type: schema.String, Required: true},
+				"line": {Type: schema.Integer},
+			},
+		},
+	})
+
+	tests := []struct {
+		name        string
+		inputSchema *schema.ParamsOneOf
+		args        string
+		wantErr     string
+	}{
+		{
+			name:        "valid nested and array input",
+			inputSchema: paramsSchema,
+			args:        `{"task":"review","priority":"high","retries":2,"tags":["go","adk"],"target":{"file":"main.go","line":42}}`,
+		},
+		{
+			name:        "invalid JSON syntax",
+			inputSchema: paramsSchema,
+			args:        `{"task":`,
+			wantErr:     "invalid",
+		},
+		{
+			name:        "trailing garbage after JSON",
+			inputSchema: paramsSchema,
+			args:        `{"task":"review"} extra`,
+			wantErr:     "invalid agent tool input JSON",
+		},
+		{
+			name:        "missing required top-level field",
+			inputSchema: paramsSchema,
+			args:        `{"priority":"low"}`,
+			wantErr:     `missing required field "task"`,
+		},
+		{
+			name:        "wrong scalar type (float for integer)",
+			inputSchema: paramsSchema,
+			args:        `{"task":"review","retries":1.5}`,
+			wantErr:     `"retries"`,
+		},
+		{
+			name:        "disallowed enum value",
+			inputSchema: paramsSchema,
+			args:        `{"task":"review","priority":"urgent"}`,
+			wantErr:     `"priority"`,
+		},
+		{
+			name:        "missing required nested object field",
+			inputSchema: paramsSchema,
+			args:        `{"task":"review","target":{"line":10}}`,
+			wantErr:     `missing required field "target.file"`,
+		},
+		{
+			name:        "wrong array element type",
+			inputSchema: paramsSchema,
+			args:        `{"task":"review","tags":["ok",123]}`,
+			wantErr:     `"tags[1]"`,
+		},
+		{
+			name: "numeric enum via JSONSchema",
+			inputSchema: schema.NewParamsOneOfByJSONSchema(&jsonschema.Schema{
+				Type: string(schema.Integer),
+				Enum: []any{1, 2, 3},
+			}),
+			args: `2`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockAgent := newMockAgentWithInputCapture("validator-agent", "validates schema", []*AgentEvent{
+				{
+					AgentName: "validator-agent",
+					Output: &AgentOutput{
+						MessageOutput: &MessageVariant{
+							IsStreaming: false,
+							Message:     schema.AssistantMessage("ok", nil),
+							Role:        schema.Assistant,
+						},
+					},
+				},
+			})
+
+			agentTool := NewAgentTool(ctx, mockAgent, WithAgentInputSchema(tt.inputSchema))
+			_, err := agentTool.(tool.InvokableTool).InvokableRun(ctx, tt.args)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.Nil(t, mockAgent.capturedInput)
+			} else {
+				require.NoError(t, err)
+				assert.Len(t, mockAgent.capturedInput, 1)
+			}
+		})
 	}
 }
