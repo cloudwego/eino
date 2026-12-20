@@ -202,7 +202,7 @@ func (a *workflowAgent) runSequential(ctx context.Context,
 		// work is in progress, so any cancel mode is honoured.
 		if cancelCtx := getCancelContext(ctx); cancelCtx != nil && cancelCtx.shouldCancel() {
 			state := &sequentialWorkflowState{InterruptIndex: i}
-			event := cancelAtTransition(ctx, "Sequential workflow cancel at transition", state)
+			event := a.cancelAtTransition(ctx, "Sequential workflow cancel at transition", state, info)
 			generator.Send(event)
 			return nil
 		}
@@ -221,7 +221,7 @@ func (a *workflowAgent) runSequential(ctx context.Context,
 			} else {
 				subIterator = subAgent.Run(seqCtx, nil, childOpts...)
 			}
-			seqState = nil
+			seqState, info = nil, nil
 		} else {
 			subIterator = subAgent.Run(seqCtx, nil, childOpts...)
 		}
@@ -356,7 +356,7 @@ func (a *workflowAgent) runLoop(ctx context.Context, generator *AsyncGenerator[*
 
 			if cancelCtx := getCancelContext(ctx); cancelCtx != nil && cancelCtx.shouldCancel() {
 				state := &loopWorkflowState{LoopIterations: i, SubAgentIndex: j}
-				event := cancelAtTransition(ctx, "Loop workflow cancel at transition", state)
+				event := a.cancelAtTransition(ctx, "Loop workflow cancel at transition", state, resumeInfo)
 				generator.Send(event)
 				return nil
 			}
@@ -375,7 +375,7 @@ func (a *workflowAgent) runLoop(ctx context.Context, generator *AsyncGenerator[*
 				} else {
 					subIterator = subAgent.Run(loopCtx, nil, childOpts...)
 				}
-				loopState = nil // Only resume the first time.
+				loopState, resumeInfo = nil, nil // Only resume the first time.
 			} else {
 				subIterator = subAgent.Run(loopCtx, nil, childOpts...)
 			}
@@ -511,7 +511,7 @@ func (a *workflowAgent) runParallel(ctx context.Context, generator *AsyncGenerat
 	// is in progress, so any cancel mode is honoured at this boundary.
 	if cancelCtx := getCancelContext(ctx); cancelCtx != nil && cancelCtx.shouldCancel() {
 		state := &parallelWorkflowState{}
-		event := cancelAtTransition(ctx, "Parallel workflow cancel before spawn", state)
+		event := a.cancelAtTransition(ctx, "Parallel workflow cancel before spawn", state, resumeInfo)
 		generator.Send(event)
 		return nil
 	}
@@ -604,7 +604,18 @@ func (a *workflowAgent) runParallel(ctx context.Context, generator *AsyncGenerat
 	return nil
 }
 
-func cancelAtTransition(ctx context.Context, info string, state any) *AgentEvent {
+func (a *workflowAgent) cancelAtTransition(ctx context.Context, info string, state any, resume *ResumeInfo) *AgentEvent {
+	// No resumed child has run yet. Saving a leaf interrupt here would
+	// replace the pending children and their IDs. Only a root workflow
+	// can acknowledge cancellation without producing a new checkpoint.
+	cc := getCancelContext(ctx)
+	if pending := a.pendingChildContexts(resume); len(pending) != 0 && cc.isRoot() {
+		if cancelErr, ok := cc.createAndMarkCancelHandled(); ok {
+			cancelErr.InterruptContexts = pending
+			return &AgentEvent{Err: cancelErr}
+		}
+	}
+
 	// state is the workflow checkpoint state (e.g. sequentialWorkflowState);
 	// nil for subContexts because this is a leaf interrupt with no child signals.
 	is, err := core.Interrupt(ctx, info, state, nil,
@@ -623,6 +634,26 @@ func cancelAtTransition(ctx context.Context, info string, state any) *AgentEvent
 			internalInterrupted: is,
 		},
 	}
+}
+
+func (a *workflowAgent) pendingChildContexts(resume *ResumeInfo) []*InterruptCtx {
+	if resume == nil || resume.InterruptInfo == nil {
+		return nil
+	}
+	wf, _ := resume.Data.(*WorkflowInterruptInfo)
+	if wf == nil {
+		return nil
+	}
+	if child := wf.SequentialInterruptInfo; child != nil {
+		return child.InterruptContexts
+	}
+	var contexts []*InterruptCtx
+	for i := range a.subAgents {
+		if child := wf.ParallelInterruptInfo[i]; child != nil {
+			contexts = append(contexts, child.InterruptContexts...)
+		}
+	}
+	return contexts
 }
 
 // SequentialAgentConfig is the configuration for NewSequentialAgent.

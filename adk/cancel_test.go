@@ -3615,3 +3615,138 @@ func TestBuildCancelFunc_CASFailStateDone(t *testing.T) {
 		t.Log("CAS race path not triggered (L743 remains a theoretical race edge)")
 	}
 }
+
+func TestCancelledResumeKeepsInterruptedChild(t *testing.T) {
+	for _, kind := range []string{"sequential", "loop", "parallel"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := context.Background()
+			runs, resumes := 0, 0
+			child := &myAgent{name: "ticket",
+				runFn: func(ctx context.Context, _ *AgentInput, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+					runs++
+					it, gen := NewAsyncIteratorPair[*AgentEvent]()
+					gen.Send(StatefulInterrupt(ctx, "Approve ticket?", "ticket-1"))
+					gen.Close()
+					return it
+				},
+				resumeFn: func(_ context.Context, info *ResumeInfo, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+					resumes++
+					assert.Equal(t, "ticket-1", info.InterruptState)
+					assert.Equal(t, "approved", info.ResumeData)
+					it, gen := NewAsyncIteratorPair[*AgentEvent]()
+					gen.Close()
+					return it
+				},
+			}
+			done := newMockRunnerAgent("completed", "completed", nil)
+			children := []Agent{done, child}
+			var workflow Agent
+			var err error
+			switch kind {
+			case "sequential":
+				workflow, err = NewSequentialAgent(ctx, &SequentialAgentConfig{Name: "workflow", Description: "test", SubAgents: children})
+			case "loop":
+				workflow, err = NewLoopAgent(ctx, &LoopAgentConfig{Name: "workflow", Description: "test", SubAgents: children, MaxIterations: 1})
+			case "parallel":
+				workflow, err = NewParallelAgent(ctx, &ParallelAgentConfig{Name: "workflow", Description: "test", SubAgents: children})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := newCancelTestStore()
+			runner := NewRunner(ctx, RunnerConfig{Agent: workflow, CheckPointStore: store})
+			iter := runner.Run(ctx, []Message{schema.UserMessage("open ticket")}, WithCheckPointID("approval"))
+			var id string
+			for event, ok := iter.Next(); ok; event, ok = iter.Next() {
+				if event.Err != nil {
+					t.Fatal(event.Err)
+				}
+				if event.Action != nil && event.Action.Interrupted != nil {
+					id = event.Action.Interrupted.InterruptContexts[0].ID
+				}
+			}
+			if id == "" {
+				t.Fatal("missing approval interrupt")
+			}
+			before, _, _ := store.Get(ctx, "approval")
+			opt, cancel := WithCancel()
+			handle, _ := cancel()
+			interrupted, err := runner.Resume(ctx, "approval", opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cancelErr := drainCancelError(t, interrupted)
+			if cancelErr == nil {
+				t.Fatal("expected cancellation")
+			}
+			if assert.Len(t, cancelErr.InterruptContexts, 1) {
+				assert.Equal(t, id, cancelErr.InterruptContexts[0].ID)
+				assert.Equal(t, "Approve ticket?", cancelErr.InterruptContexts[0].Info)
+			}
+			assert.NoError(t, handle.Wait())
+			assert.Equal(t, 1, runs)
+			assert.Zero(t, resumes)
+			after, _, _ := store.Get(ctx, "approval")
+			if string(before) != string(after) {
+				t.Error("checkpoint replaced before child resumed")
+			}
+			final, err := runner.ResumeWithParams(ctx, "approval", &ResumeParams{Targets: map[string]any{id: "approved"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assert.Empty(t, drainResumeErrors(t, final))
+			assert.Equal(t, 1, done.callCount, "completed sibling must not replay")
+			assert.Equal(t, 1, runs, "a previously started side effect must not run again")
+			assert.Equal(t, 1, resumes, "the original approval must remain resumable")
+		})
+	}
+}
+
+func TestCancelAfterResumedChildSavesNewTransition(t *testing.T) {
+	ctx := context.Background()
+	opt, cancel := WithCancel()
+	resumes := 0
+	child := &myAgent{
+		name: "ticket",
+		runFn: func(ctx context.Context, _ *AgentInput, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+			it, gen := NewAsyncIteratorPair[*AgentEvent]()
+			gen.Send(StatefulInterrupt(ctx, "Approve ticket?", "ticket-1"))
+			gen.Close()
+			return it
+		},
+		resumeFn: func(_ context.Context, _ *ResumeInfo, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+			resumes++
+			cancel(WithAgentCancelMode(CancelAfterChatModel))
+			it, gen := NewAsyncIteratorPair[*AgentEvent]()
+			gen.Close()
+			return it
+		},
+	}
+	next := newMockRunnerAgent("next", "next", nil)
+	workflow, err := NewSequentialAgent(ctx, &SequentialAgentConfig{
+		Name: "workflow", Description: "test", SubAgents: []Agent{child, next},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newCancelTestStore()
+	runner := NewRunner(ctx, RunnerConfig{Agent: workflow, CheckPointStore: store})
+	iter := runner.Run(ctx, []Message{schema.UserMessage("open ticket")}, WithCheckPointID("progress"))
+	assert.Empty(t, drainResumeErrors(t, iter))
+	before, _, _ := store.Get(ctx, "progress")
+	resumed, err := runner.Resume(ctx, "progress", opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.NotNil(t, drainCancelError(t, resumed))
+	assert.Zero(t, next.callCount)
+	after, _, _ := store.Get(ctx, "progress")
+	assert.NotEqual(t, before, after)
+	final, err := runner.Resume(ctx, "progress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Empty(t, drainResumeErrors(t, final))
+	assert.Equal(t, 1, resumes)
+	assert.Equal(t, 1, next.callCount)
+}
