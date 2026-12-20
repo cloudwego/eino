@@ -19,10 +19,15 @@ package adk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-
 	"github.com/bytedance/sonic"
+	"github.com/eino-contrib/jsonschema"
+	"io"
+	"reflect"
+	"strconv"
+	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
@@ -189,10 +194,13 @@ func (at *typedAgentTool[M]) InvokableRun(ctx context.Context, argumentsInJSON s
 					return "", err
 				}
 				argumentsInJSON = req.Request
+			} else {
+				if err := validateAgentToolInput(argumentsInJSON, at.inputSchema); err != nil {
+					return "", err
+				}
 			}
 			input = newTypedUserMessages[M](argumentsInJSON)
 		}
-
 		runner := newTypedInvokableAgentToolRunner(at.agent, ms, enableStreaming)
 		iter = runner.Run(ctx, input,
 			append(extractAndDeriveAgentToolCancelCtx(ctx, at.agent.Name(ctx), opts), WithCheckPointID(bridgeCheckpointID), withSharedParentSession())...)
@@ -402,5 +410,150 @@ func newTypedInvokableAgentToolRunner[M MessageType](agent TypedAgent[M], store 
 		a:               agent,
 		enableStreaming: enableStreaming,
 		store:           store,
+	}
+}
+
+func validateAgentToolInput(argumentsInJSON string, inputSchema *schema.ParamsOneOf) error {
+	if inputSchema == nil {
+		return nil
+	}
+	jsonSchema, err := inputSchema.ToJSONSchema()
+	if err != nil {
+		return fmt.Errorf("failed to convert agent input schema: %w", err)
+	}
+	if jsonSchema == nil {
+		return nil
+	}
+	decoder := json.NewDecoder(strings.NewReader(argumentsInJSON))
+	decoder.UseNumber()
+
+	var args any
+	if err := decoder.Decode(&args); err != nil {
+		return fmt.Errorf("invalid agent tool input JSON: %w", err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("invalid agent tool input JSON: trailing data")
+		}
+		return fmt.Errorf("invalid agent tool input JSON: %w", err)
+	}
+	return validateJSONValue(args, jsonSchema, "")
+}
+
+func validateJSONValue(val any, sc *jsonschema.Schema, fieldPath string) error {
+	switch sc.Type {
+	case string(schema.Object):
+		obj, ok := val.(map[string]any)
+		if !ok {
+			return fmt.Errorf("field %q: expected object, got %T", fieldPath, val)
+		}
+		for _, v := range sc.Required {
+			if _, ok := obj[v]; !ok {
+				return fmt.Errorf("missing required field %q", joinFieldPath(fieldPath, v))
+			}
+		}
+		if sc.Properties != nil {
+			for pair := sc.Properties.Oldest(); pair != nil; pair = pair.Next() {
+				proVal, exists := obj[pair.Key]
+				if !exists {
+					continue
+				}
+				if err := validateJSONValue(proVal, pair.Value, joinFieldPath(fieldPath, pair.Key)); err != nil {
+					return err
+				}
+			}
+
+		}
+	case string(schema.Array):
+		arr, ok := val.([]any)
+		if !ok {
+			return fmt.Errorf("field %q: expected array, got %T", fieldPath, val)
+		}
+		if sc.Items != nil {
+			for i, v := range arr {
+				if err := validateJSONValue(v, sc.Items, fmt.Sprintf("%s[%d]", fieldPath, i)); err != nil {
+					return err
+				}
+			}
+		}
+	case string(schema.String):
+		if _, ok := val.(string); !ok {
+			return fmt.Errorf("field %q: expected string, got %T", fieldPath, val)
+		}
+	case string(schema.Boolean):
+		if _, ok := val.(bool); !ok {
+			return fmt.Errorf("field %q: expected bool, got %T", fieldPath, val)
+		}
+	case string(schema.Integer):
+		v, ok := val.(json.Number)
+		if !ok {
+			return fmt.Errorf("field %q: expected Number, got %T", fieldPath, val)
+		}
+		if _, err := strconv.ParseInt(string(v), 10, 64); err != nil {
+			return fmt.Errorf("field %q: expected ParseInt  64 bitSize, got %T", fieldPath, val)
+		}
+	case string(schema.Number):
+		v, ok := val.(json.Number)
+		if !ok {
+			return fmt.Errorf("field %q: expected Number, got %T", fieldPath, val)
+		}
+		if _, err := strconv.ParseFloat(string(v), 64); err != nil {
+			return fmt.Errorf("field %q: expected ParseFloat 64 bitSize, got %T", fieldPath, val)
+		}
+	case string(schema.Null):
+		if val != nil {
+			return fmt.Errorf("field %q: expected null, got %T", fieldPath, val)
+		}
+	}
+
+	if len(sc.Enum) > 0 {
+		matched := false
+		for _, allowed := range sc.Enum {
+			if jsonValuesEqual(val, allowed) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("field %q: value %v is not in allowed enum %v", fieldPath, val, sc.Enum)
+		}
+	}
+	return nil
+}
+
+func joinFieldPath(parent, child string) string {
+	if parent == "" {
+		return child
+	}
+	return parent + "." + child
+}
+
+func jsonValuesEqual(a, b any) bool {
+	if fa, okA := toFloat64(a); okA {
+		if fb, okB := toFloat64(b); okB {
+			return fa == fb
+		}
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	default:
+		return 0, false
 	}
 }
