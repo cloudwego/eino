@@ -150,18 +150,20 @@ func newOptionableTool[T, D any](desc *schema.ToolInfo, i OptionableInvokeFunc[T
 	to := getToolOptions(opts...)
 
 	return &invokableTool[T, D]{
-		info: desc,
-		um:   to.um,
-		m:    to.m,
-		Fn:   i,
+		info:       desc,
+		um:         to.um,
+		m:          to.m,
+		strictArgs: to.strictArgs,
+		Fn:         i,
 	}
 }
 
 type invokableTool[T, D any] struct {
 	info *schema.ToolInfo
 
-	um UnmarshalArguments
-	m  MarshalOutput
+	um         UnmarshalArguments
+	m          MarshalOutput
+	strictArgs bool
 
 	Fn OptionableInvokeFunc[T, D]
 }
@@ -191,6 +193,12 @@ func (i *invokableTool[T, D]) InvokableRun(ctx context.Context, arguments string
 		err = sonic.UnmarshalString(arguments, &inst)
 		if err != nil {
 			return "", fmt.Errorf("[LocalFunc] failed to unmarshal arguments in json, toolName=%s, err=%w", i.getToolName(), err)
+		}
+	}
+
+	if i.strictArgs {
+		if verr := strictValidateArguments(i.info, arguments); verr != nil {
+			return "", fmt.Errorf("[LocalFunc] failed to invoke tool, toolName=%s, err=%w", i.getToolName(), verr)
 		}
 	}
 
@@ -255,16 +263,18 @@ func newOptionableEnhancedTool[T any](desc *schema.ToolInfo, i OptionableEnhance
 	to := getToolOptions(opts...)
 
 	return &enhancedInvokableTool[T]{
-		info: desc,
-		um:   to.um,
-		Fn:   i,
+		info:       desc,
+		um:         to.um,
+		strictArgs: to.strictArgs,
+		Fn:         i,
 	}
 }
 
 type enhancedInvokableTool[T any] struct {
 	info *schema.ToolInfo
 
-	um UnmarshalArguments
+	um         UnmarshalArguments
+	strictArgs bool
 
 	Fn OptionableEnhancedInvokeFunc[T]
 }
@@ -294,6 +304,12 @@ func (e *enhancedInvokableTool[T]) InvokableRun(ctx context.Context, toolArgumen
 		err = sonic.UnmarshalString(toolArgument.Text, &inst)
 		if err != nil {
 			return nil, fmt.Errorf("[EnhancedLocalFunc] failed to unmarshal arguments in json, toolName=%s, err=%w", e.getToolName(), err)
+		}
+	}
+
+	if e.strictArgs {
+		if verr := strictValidateArguments(e.info, toolArgument.Text); verr != nil {
+			return nil, fmt.Errorf("[EnhancedLocalFunc] failed to invoke tool, toolName=%s, err=%w", e.getToolName(), verr)
 		}
 	}
 
