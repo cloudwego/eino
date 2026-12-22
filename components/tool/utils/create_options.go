@@ -33,6 +33,7 @@ type toolOptions struct {
 	um         UnmarshalArguments
 	m          MarshalOutput
 	scModifier SchemaModifierFn
+	strictArgs bool
 }
 
 // Option is the option func for the tool.
@@ -67,6 +68,17 @@ type SchemaModifierFn func(jsonTagName string, t reflect.Type, tag reflect.Struc
 func WithSchemaModifier(modifier SchemaModifierFn) Option {
 	return func(o *toolOptions) {
 		o.scModifier = modifier
+	}
+}
+
+// WithStrictArgumentValidation enables opt-in validation of tool call
+// arguments against the tool's declared schema: required parameters must be
+// present, and unknown top-level parameters are rejected when the schema sets
+// "additionalProperties": false. Without this option, behavior is unchanged
+// (lenient unmarshalling, as before). See issue #1551.
+func WithStrictArgumentValidation() Option {
+	return func(o *toolOptions) {
+		o.strictArgs = true
 	}
 }
 
