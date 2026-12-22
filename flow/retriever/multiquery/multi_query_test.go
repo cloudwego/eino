@@ -18,6 +18,7 @@ package multiquery
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -51,11 +52,12 @@ func (m *mockRetriever) Retrieve(ctx context.Context, query string, opts ...retr
 }
 
 type mockModel struct {
+	content string
 }
 
 func (m *mockModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	return &schema.Message{
-		Content: "12\n23\n34\n14\n23\n45",
+		Content: m.content,
 	}, nil
 }
 
@@ -72,7 +74,7 @@ func TestMultiQueryRetriever(t *testing.T) {
 
 	// use default llm
 	mqr, err := NewRetriever(ctx, &Config{
-		RewriteLLM:    &mockModel{},
+		RewriteLLM:    &mockModel{content: "12\n23\n34\n14\n23\n45"},
 		OrigRetriever: &mockRetriever{},
 	})
 	if err != nil {
@@ -114,5 +116,47 @@ func TestMultiQueryRetriever(t *testing.T) {
 	}
 	if len(result) != 3 {
 		t.Fatal("default llm retrieve result is unexpected")
+	}
+}
+
+type queryEchoRetriever struct{}
+
+func (queryEchoRetriever) Retrieve(_ context.Context, query string, _ ...retriever.Option) ([]*schema.Document, error) {
+	return []*schema.Document{{ID: query}}, nil
+}
+
+func TestDefaultRewriteSkipsBlankLines(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{"blank before limit", "train fares\n\nrail passes\nseat classes", []string{"train fares", "rail passes"}},
+		{"whitespace and CRLF", " \t\r\ntrain fares\r\nrail passes\r\n", []string{"train fares", "rail passes"}},
+		{"trailing newline", "train fares\n", []string{"train fares"}},
+		{"blank output", " \n\t", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := NewRetriever(ctx, &Config{
+				RewriteLLM:    &mockModel{content: tt.content},
+				OrigRetriever: queryEchoRetriever{},
+				MaxQueriesNum: 2,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			docs, err := r.Retrieve(ctx, "train tickets")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, doc := range docs {
+				got = append(got, doc.ID)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("retrieved queries = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
