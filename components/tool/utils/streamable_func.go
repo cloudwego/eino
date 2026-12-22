@@ -82,8 +82,9 @@ func newOptionableStreamTool[T, D any](desc *schema.ToolInfo, s OptionableStream
 type streamableTool[T, D any] struct {
 	info *schema.ToolInfo
 
-	um UnmarshalArguments
-	m  MarshalOutput
+	um         UnmarshalArguments
+	m          MarshalOutput
+	strictArgs bool
 
 	Fn OptionableStreamFunc[T, D]
 }
@@ -117,6 +118,12 @@ func (s *streamableTool[T, D]) StreamableRun(ctx context.Context, argumentsInJSO
 		err = sonic.UnmarshalString(argumentsInJSON, &inst)
 		if err != nil {
 			return nil, fmt.Errorf("[LocalStreamFunc] failed to unmarshal arguments in json, toolName=%s, err=%w", s.getToolName(), err)
+		}
+	}
+
+	if s.strictArgs {
+		if verr := strictValidateArguments(s.info, argumentsInJSON); verr != nil {
+			return nil, fmt.Errorf("[LocalStreamFunc] failed to invoke tool, toolName=%s, err=%w", s.getToolName(), verr)
 		}
 	}
 
@@ -200,16 +207,18 @@ func newOptionableEnhancedStreamTool[T any](desc *schema.ToolInfo, s OptionableE
 	to := getToolOptions(opts...)
 
 	return &enhancedStreamableTool[T]{
-		info: desc,
-		um:   to.um,
-		Fn:   s,
+		info:       desc,
+		um:         to.um,
+		strictArgs: to.strictArgs,
+		Fn:         s,
 	}
 }
 
 type enhancedStreamableTool[T any] struct {
 	info *schema.ToolInfo
 
-	um UnmarshalArguments
+	um         UnmarshalArguments
+	strictArgs bool
 
 	Fn OptionableEnhancedStreamFunc[T]
 }
@@ -240,6 +249,12 @@ func (s *enhancedStreamableTool[T]) StreamableRun(ctx context.Context, toolArgum
 		err = sonic.UnmarshalString(toolArgument.Text, &inst)
 		if err != nil {
 			return nil, fmt.Errorf("[EnhancedLocalStreamFunc] failed to unmarshal arguments in json, toolName=%s, err=%w", s.getToolName(), err)
+		}
+	}
+
+	if s.strictArgs {
+		if verr := strictValidateArguments(s.info, toolArgument.Text); verr != nil {
+			return nil, fmt.Errorf("[EnhancedLocalStreamFunc] failed to invoke tool, toolName=%s, err=%w", s.getToolName(), verr)
 		}
 	}
 
