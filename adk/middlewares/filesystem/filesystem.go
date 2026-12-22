@@ -253,6 +253,21 @@ type MiddlewareConfig struct {
 	// optional
 	GrepToolConfig *ToolConfig
 
+	// EnableLargeToolResultOffloading enables automatic offloading of large tool results to Backend.
+	// Disabled by default to preserve the behavior of existing New / NewTyped callers.
+	// Note: the deprecated Config uses WithoutLargeToolResultOffloading with the opposite default.
+	// optional, false(disabled) by default
+	EnableLargeToolResultOffloading bool
+	// LargeToolResultOffloadingTokenLimit sets the token threshold to trigger offloading.
+	// Used only when EnableLargeToolResultOffloading is true.
+	// optional, 20000 by default
+	LargeToolResultOffloadingTokenLimit int
+	// LargeToolResultOffloadingPathGen generates the write path for offloaded results based on context and ToolInput.
+	// Used only when EnableLargeToolResultOffloading is true.
+	// Backends with path restrictions should override the default "/large_tool_result/{ToolCallID}".
+	// optional, "/large_tool_result/{ToolCallID}" by default
+	LargeToolResultOffloadingPathGen func(ctx context.Context, input *compose.ToolInput) (string, error)
+
 	// UseMultiModalRead enables multimodal read_file tool (EnhancedInvokableTool).
 	// When true, read_file returns results via schema.ToolResult.Parts instead of plain text string.
 	//
@@ -364,9 +379,21 @@ func NewTyped[M adk.MessageType](ctx context.Context, config *MiddlewareConfig) 
 		systemPrompt = *config.CustomSystemPrompt
 	}
 
+	// Opt-in large tool result offloading for New / NewTyped.
+	var offloading *compose.ToolMiddleware
+	if config.EnableLargeToolResultOffloading {
+		tm := newToolResultOffloading(ctx, &toolResultOffloadingConfig{
+			Backend:       config.Backend,
+			TokenLimit:    config.LargeToolResultOffloadingTokenLimit,
+			PathGenerator: config.LargeToolResultOffloadingPathGen,
+		})
+		offloading = &tm
+	}
+
 	m := &typedFilesystemMiddleware[M]{
 		additionalInstruction: systemPrompt,
 		additionalTools:       ts,
+		offloading:            offloading,
 	}
 
 	return m, nil
@@ -399,6 +426,7 @@ type typedFilesystemMiddleware[M adk.MessageType] struct {
 	*adk.TypedBaseChatModelAgentMiddleware[M]
 	additionalInstruction string
 	additionalTools       []tool.BaseTool
+	offloading            *compose.ToolMiddleware
 }
 
 func (m *typedFilesystemMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
@@ -412,6 +440,59 @@ func (m *typedFilesystemMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *
 	}
 	nRunCtx.Tools = append(nRunCtx.Tools, m.additionalTools...)
 	return ctx, &nRunCtx, nil
+}
+
+// WrapInvokableToolCall offloads large tool results to the filesystem backend when enabled.
+// It mirrors the WrapToolCall behavior of the deprecated NewMiddleware constructor.
+func (m *typedFilesystemMiddleware[M]) WrapInvokableToolCall(_ context.Context, endpoint adk.InvokableToolCallEndpoint, tCtx *adk.ToolContext) (adk.InvokableToolCallEndpoint, error) {
+	if m.offloading == nil || m.offloading.Invokable == nil || tCtx == nil {
+		return endpoint, nil
+	}
+	wrapped := m.offloading.Invokable(func(ctx context.Context, input *compose.ToolInput) (*compose.ToolOutput, error) {
+		result, err := endpoint(ctx, input.Arguments, input.CallOptions...)
+		if err != nil {
+			return nil, err
+		}
+		return &compose.ToolOutput{Result: result}, nil
+	})
+	return func(ctx context.Context, argumentsInJSON string, opts ...tool.Option) (string, error) {
+		out, err := wrapped(ctx, &compose.ToolInput{
+			Name:        tCtx.Name,
+			CallID:      tCtx.CallID,
+			Arguments:   argumentsInJSON,
+			CallOptions: opts,
+		})
+		if err != nil {
+			return "", err
+		}
+		return out.Result, nil
+	}, nil
+}
+
+// WrapStreamableToolCall offloads large streamed tool results to the filesystem backend when enabled.
+func (m *typedFilesystemMiddleware[M]) WrapStreamableToolCall(_ context.Context, endpoint adk.StreamableToolCallEndpoint, tCtx *adk.ToolContext) (adk.StreamableToolCallEndpoint, error) {
+	if m.offloading == nil || m.offloading.Streamable == nil || tCtx == nil {
+		return endpoint, nil
+	}
+	wrapped := m.offloading.Streamable(func(ctx context.Context, input *compose.ToolInput) (*compose.StreamToolOutput, error) {
+		reader, err := endpoint(ctx, input.Arguments, input.CallOptions...)
+		if err != nil {
+			return nil, err
+		}
+		return &compose.StreamToolOutput{Result: reader}, nil
+	})
+	return func(ctx context.Context, argumentsInJSON string, opts ...tool.Option) (*schema.StreamReader[string], error) {
+		out, err := wrapped(ctx, &compose.ToolInput{
+			Name:        tCtx.Name,
+			CallID:      tCtx.CallID,
+			Arguments:   argumentsInJSON,
+			CallOptions: opts,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return out.Result, nil
+	}, nil
 }
 
 // toolSpec defines a specification for creating a filesystem tool.
