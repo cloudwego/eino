@@ -91,7 +91,13 @@ func NewRetriever(ctx context.Context, config *Config) (retriever.Retriever, err
 		}
 		if parser == nil {
 			parser = func(ctx context.Context, message *schema.Message) ([]string, error) {
-				return strings.Split(message.Content, "\n"), nil
+				var queries []string
+				for _, line := range strings.Split(message.Content, "\n") {
+					if query := strings.TrimSpace(line); query != "" {
+						queries = append(queries, query)
+					}
+				}
+				return queries, nil
 			}
 		}
 
@@ -136,7 +142,7 @@ type Config struct {
 	RewriteTemplate prompt.ChatTemplate
 	//	c. origin query variable of your custom template, it can be empty if you use default template
 	QueryVar string
-	//	d. parser llm output to queries, split content using "\n" by default
+	//	d. parse LLM output into queries; by default, trim each line and skip blank lines
 	LLMOutputParser func(context.Context, *schema.Message) ([]string, error)
 	// 2. set RewriteHandler to provide custom query generation logic, possibly without a ChatModel. If this field is set, it takes precedence over other configurations above
 	RewriteHandler func(ctx context.Context, query string) ([]string, error)
