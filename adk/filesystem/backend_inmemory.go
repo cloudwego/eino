@@ -752,7 +752,11 @@ func (c *grepCollector) findMultilineMatches(filePath, content string, re *regex
 		matchStart := match[0]
 		matchEnd := match[1]
 		startLineNum := 1 + strings.Count(content[:matchStart], "\n")
-		endLineNum := 1 + strings.Count(content[:matchEnd], "\n")
+		endLineNum := startLineNum
+		if matchEnd > matchStart {
+			// The end offset is exclusive, so use the line of the last matched byte.
+			endLineNum += strings.Count(content[matchStart:matchEnd-1], "\n")
+		}
 
 		for lineNum := startLineNum; lineNum <= endLineNum && lineNum <= len(lines); lineNum++ {
 			fileMatches = append(fileMatches, GrepMatch{
