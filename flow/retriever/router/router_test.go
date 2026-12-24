@@ -54,6 +54,52 @@ func (m *mockRetriever) GetType() string {
 	return "Mock"
 }
 
+type retrieverWithPanickingType struct{ mockRetriever }
+
+func (r *retrieverWithPanickingType) GetType() string {
+	panic("retriever type unavailable")
+}
+
+func TestRouterRetrieverUsesDefaultRouter(t *testing.T) {
+	ctx := context.Background()
+	r, err := NewRetriever(ctx, &Config{
+		Retrievers: map[string]retriever.Retriever{
+			"first":  &mockRetriever{},
+			"second": &mockRetriever{},
+		},
+		FusionFunc: func(_ context.Context, result map[string][]*schema.Document) ([]*schema.Document, error) {
+			return append(result["first"], result["second"]...), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := r.Retrieve(ctx, "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(docs) != 2 || docs[0].ID != "1" || docs[1].ID != "1" {
+		t.Fatalf("default router did not retrieve from both sources: %v", docs)
+	}
+}
+
+func TestRouterRetrieverReportsMetadataPanic(t *testing.T) {
+	ctx := context.Background()
+	r, err := NewRetriever(ctx, &Config{
+		Retrievers: map[string]retriever.Retriever{"broken": &retrieverWithPanickingType{}},
+		Router: func(_ context.Context, _ string) ([]string, error) {
+			return []string{"broken"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.Retrieve(ctx, "query")
+	if err == nil || !strings.Contains(err.Error(), "retriever type unavailable") {
+		t.Fatalf("Retrieve error = %v, want retriever type error", err)
+	}
+}
+
 func TestRouterRetriever(t *testing.T) {
 	ctx := context.Background()
 	r, err := NewRetriever(ctx, &Config{

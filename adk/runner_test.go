@@ -17,7 +17,9 @@
 package adk
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -261,6 +263,38 @@ func TestRunner_Query_WithStreaming(t *testing.T) {
 	// Verify that the iterator is now closed
 	_, ok = iterator.Next()
 	assert.False(t, ok)
+}
+
+func TestRunnerResumeWithNilParams(t *testing.T) {
+	ctx := context.Background()
+	runner := NewRunner(ctx, RunnerConfig{CheckPointStore: newMyStore()})
+
+	iter, err := runner.ResumeWithParams(ctx, "checkpoint", nil)
+	require.Nil(t, iter)
+	require.ErrorContains(t, err, "resume params are nil")
+}
+
+func TestRunnerRejectsCheckpointWithoutRunSession(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name   string
+		runCtx *runContext
+	}{
+		{name: "missing run context"},
+		{name: "missing session", runCtx: &runContext{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var encoded bytes.Buffer
+			require.NoError(t, gob.NewEncoder(&encoded).Encode(&serialization{RunCtx: tt.runCtx}))
+			store := newMyStore()
+			require.NoError(t, store.Set(ctx, "invalid-checkpoint", encoded.Bytes()))
+			runner := NewRunner(ctx, RunnerConfig{CheckPointStore: store})
+
+			iter, err := runner.Resume(ctx, "invalid-checkpoint")
+			require.Nil(t, iter)
+			require.ErrorContains(t, err, "checkpoint: missing run session")
+		})
+	}
 }
 
 func TestResumeWithMissingCheckpoint(t *testing.T) {

@@ -17,6 +17,7 @@
 package schema
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestStream(t *testing.T) {
@@ -502,6 +504,25 @@ func TestStreamReaderWithConvert(t *testing.T) {
 
 	assert.NotNil(t, e)
 	assert.Equal(t, cntA, 2)
+}
+
+func TestStreamReaderWithConvertPreservesNilInterfaceChunks(t *testing.T) {
+	type element interface{ String() string }
+	var typedNil *bytes.Buffer
+	value := bytes.NewBufferString("value")
+	source := StreamReaderFromArray([]element{nil, typedNil, value})
+	reader := StreamReaderWithConvert(source, func(chunk element) (element, error) {
+		return chunk, nil
+	})
+	defer reader.Close()
+
+	for _, want := range []element{nil, typedNil, value} {
+		got, err := reader.Recv()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	_, err := reader.Recv()
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestStreamReaderWithConvert_ErrWrapperContinue(t *testing.T) {

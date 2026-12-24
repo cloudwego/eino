@@ -130,9 +130,9 @@ func (r *TypedRunner[M]) Resume(ctx context.Context, checkPointID string, opts .
 // This is the most common and powerful way to resume, allowing you to target specific interrupt points
 // (identified by their address/ID) and provide them with data.
 //
-// The params.Targets map should contain the addresses of the components to be resumed as keys. These addresses
-// can point to any interruptible component in the entire execution graph, including ADK agents, compose
-// graph nodes, or tools. The value can be the resume data for that component, or `nil` if no data is needed.
+// The params argument must be non-nil. The keys in its Targets map are the addresses of the components
+// to resume. These can point to any interruptible component, including ADK agents, compose graph nodes,
+// or tools. The value is the resume data for that component, or nil if no data is needed.
 //
 // When using this method:
 //   - Components whose addresses are in the params.Targets map will receive `isResumeFlow = true` when they
@@ -145,6 +145,9 @@ func (r *TypedRunner[M]) Resume(ctx context.Context, checkPointID string, opts .
 //     naturally re-interrupt if one of their interrupted children re-interrupts, as they receive the
 //     new `CompositeInterrupt` signal from them.
 func (r *TypedRunner[M]) ResumeWithParams(ctx context.Context, checkPointID string, params *ResumeParams, opts ...AgentRunOption) (*AsyncIterator[*TypedAgentEvent[M]], error) {
+	if params == nil {
+		return nil, fmt.Errorf("failed to resume: resume params are nil")
+	}
 	return r.resumeInternal(ctx, checkPointID, params.Targets, opts...)
 }
 
@@ -211,6 +214,9 @@ func typedRunnerResumeInternalImpl[M MessageType](a TypedAgent[M], store CheckPo
 	ctx, runCtx, resumeInfo, err := runnerLoadCheckPointImpl(store, ctx, checkPointID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load from checkpoint: %w", err)
+	}
+	if runCtx == nil || runCtx.Session == nil {
+		return nil, fmt.Errorf("failed to load from checkpoint: missing run session")
 	}
 
 	// Resume uses the streaming mode persisted in the checkpoint, not the value the

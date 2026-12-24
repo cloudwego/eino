@@ -16,7 +16,10 @@
 
 package model
 
-import "github.com/cloudwego/eino/schema"
+import (
+	"github.com/cloudwego/eino/internal/generic"
+	"github.com/cloudwego/eino/schema"
+)
 
 // Options is the common options for the model.
 type Options struct {
@@ -61,6 +64,7 @@ type Options struct {
 // composable: each Option carries either a common-option setter (applied via
 // [GetCommonOptions]) or an implementation-specific setter (applied via
 // [GetImplSpecificOptions]), never both.
+// Common slice options copy the slice itself. Objects referenced by its elements are shared.
 type Option struct {
 	apply func(opts *Options)
 
@@ -71,7 +75,7 @@ type Option struct {
 func WithTemperature(temperature float32) Option {
 	return Option{
 		apply: func(opts *Options) {
-			opts.Temperature = &temperature
+			opts.Temperature = generic.PtrOf(temperature)
 		},
 	}
 }
@@ -80,7 +84,7 @@ func WithTemperature(temperature float32) Option {
 func WithMaxTokens(maxTokens int) Option {
 	return Option{
 		apply: func(opts *Options) {
-			opts.MaxTokens = &maxTokens
+			opts.MaxTokens = generic.PtrOf(maxTokens)
 		},
 	}
 }
@@ -89,7 +93,7 @@ func WithMaxTokens(maxTokens int) Option {
 func WithModel(name string) Option {
 	return Option{
 		apply: func(opts *Options) {
-			opts.Model = &name
+			opts.Model = generic.PtrOf(name)
 		},
 	}
 }
@@ -98,16 +102,17 @@ func WithModel(name string) Option {
 func WithTopP(topP float32) Option {
 	return Option{
 		apply: func(opts *Options) {
-			opts.TopP = &topP
+			opts.TopP = generic.PtrOf(topP)
 		},
 	}
 }
 
 // WithStop is the option to set the stop words for the model.
 func WithStop(stop []string) Option {
+	stop = copyOptionSlice(stop)
 	return Option{
 		apply: func(opts *Options) {
-			opts.Stop = stop
+			opts.Stop = copyOptionSlice(stop)
 		},
 	}
 }
@@ -117,9 +122,10 @@ func WithTools(tools []*schema.ToolInfo) Option {
 	if tools == nil {
 		tools = []*schema.ToolInfo{}
 	}
+	tools = copyOptionSlice(tools)
 	return Option{
 		apply: func(opts *Options) {
-			opts.Tools = tools
+			opts.Tools = copyOptionSlice(tools)
 		},
 	}
 }
@@ -144,9 +150,10 @@ func WithDeferredTools(tools []*schema.ToolInfo) Option {
 	if tools == nil {
 		tools = []*schema.ToolInfo{}
 	}
+	tools = copyOptionSlice(tools)
 	return Option{
 		apply: func(opts *Options) {
-			opts.DeferredTools = tools
+			opts.DeferredTools = copyOptionSlice(tools)
 		},
 	}
 }
@@ -155,12 +162,17 @@ func WithDeferredTools(tools []*schema.ToolInfo) Option {
 // tool names to constrain the model to a specific subset of the available tools.
 // Only available for ChatModel.
 func WithToolChoice(toolChoice schema.ToolChoice, allowedToolNames ...string) Option {
+	allowedToolNames = copyOptionSlice(allowedToolNames)
 	return Option{
 		apply: func(opts *Options) {
-			opts.ToolChoice = &toolChoice
-			opts.AllowedToolNames = allowedToolNames
+			opts.ToolChoice = generic.PtrOf(toolChoice)
+			opts.AllowedToolNames = copyOptionSlice(allowedToolNames)
 		},
 	}
+}
+
+func copyOptionSlice[T any](values []T) []T {
+	return append(values[:0:0], values...)
 }
 
 // WithAgenticToolChoice is the option to set tool choice for the agentic model.

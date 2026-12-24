@@ -20,7 +20,9 @@ import (
 	"testing"
 
 	"github.com/smartystreets/goconvey/convey"
+	"github.com/stretchr/testify/assert"
 
+	"github.com/cloudwego/eino/internal/generic"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -105,6 +107,59 @@ func TestOptions(t *testing.T) {
 		convey.So(opts.AgenticToolChoice.Forced, convey.ShouldNotBeNil)
 		convey.So(opts.AgenticToolChoice.Forced.Tools, convey.ShouldResemble, allowedTools)
 	})
+}
+
+func TestCommonOptionsCanBeReused(t *testing.T) {
+	tool := &schema.ToolInfo{Name: "lookup"}
+	deferredTool := &schema.ToolInfo{Name: "search"}
+	stops := []string{"stop"}
+	tools := []*schema.ToolInfo{tool}
+	deferred := []*schema.ToolInfo{deferredTool}
+	allowed := []string{"lookup"}
+	opts := []Option{
+		WithModel("model"),
+		WithTemperature(0.5),
+		WithMaxTokens(100),
+		WithTopP(0.75),
+		WithStop(stops),
+		WithTools(tools),
+		WithDeferredTools(deferred),
+		WithToolChoice(schema.ToolChoiceForced, allowed...),
+	}
+	want := &Options{
+		Model:            generic.PtrOf("model"),
+		Temperature:      generic.PtrOf(float32(0.5)),
+		MaxTokens:        generic.PtrOf(100),
+		TopP:             generic.PtrOf(float32(0.75)),
+		Stop:             []string{"stop"},
+		Tools:            []*schema.ToolInfo{tool},
+		DeferredTools:    []*schema.ToolInfo{deferredTool},
+		ToolChoice:       generic.PtrOf(schema.ToolChoiceForced),
+		AllowedToolNames: []string{"lookup"},
+	}
+
+	stops[0] = "changed input"
+	tools[0] = nil
+	deferred[0] = nil
+	allowed[0] = "changed input"
+	first := GetCommonOptions(nil, opts...)
+	assert.Equal(t, want, first)
+
+	*first.Model = "changed result"
+	*first.Temperature = 0
+	*first.MaxTokens = 0
+	*first.TopP = 0
+	*first.ToolChoice = ""
+	first.Stop[0] = "changed result"
+	first.Tools[0] = nil
+	first.DeferredTools[0] = nil
+	first.AllowedToolNames[0] = "changed result"
+	assert.Equal(t, want, GetCommonOptions(nil, opts...))
+
+	empty := GetCommonOptions(nil, WithStop(nil), WithDeferredTools(nil), WithToolChoice(schema.ToolChoiceForced))
+	assert.Nil(t, empty.Stop)
+	assert.Equal(t, []*schema.ToolInfo{}, empty.DeferredTools)
+	assert.Nil(t, empty.AllowedToolNames)
 }
 
 type implOption struct {
