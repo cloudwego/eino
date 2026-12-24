@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/cloudwego/eino/callbacks"
@@ -84,6 +85,59 @@ func (t *testModel) Stream(ctx context.Context, input []*schema.Message, opts ..
 	sw.Send(nil, nil)
 	sw.Close()
 	return sr, nil
+}
+
+func TestGraphCallRejectsInvalidNodeOptions(t *testing.T) {
+	ctx := context.Background()
+	child := NewGraph[string, string]()
+	require.NoError(t, child.AddLambdaNode("node", InvokableLambdaWithOption(
+		func(_ context.Context, input string, _ ...string) (string, error) { return input, nil },
+	)))
+	require.NoError(t, child.AddEdge(START, "node"))
+	require.NoError(t, child.AddEdge("node", END))
+
+	graph := NewGraph[string, string]()
+	require.NoError(t, graph.AddGraphNode("child", child))
+	require.NoError(t, graph.AddEdge(START, "child"))
+	require.NoError(t, graph.AddEdge("child", END))
+	runnable, err := graph.Compile(ctx)
+	require.NoError(t, err)
+
+	childPath := NewNodePath("child", "node")
+	for _, tt := range []struct {
+		name string
+		opt  Option
+		want string
+	}{
+		{
+			name: "nil path",
+			opt:  WithLambdaOption("value").DesignateNodeWithPath(nil),
+			want: "call option has designated an empty path",
+		},
+		{
+			name: "nil path after a subgraph target",
+			opt:  WithLambdaOption("value").DesignateNodeWithPath(childPath, nil),
+			want: "call option has designated an empty path",
+		},
+		{
+			name: "nil value for a typed option",
+			opt:  WithLambdaOption(nil).DesignateNodeWithPath(childPath),
+			want: "option type[<nil>] is different",
+		},
+		{
+			name: "nil value after a valid typed option",
+			opt:  WithLambdaOption("value", nil).DesignateNodeWithPath(childPath),
+			want: "unexpected component option type, expected:string, actual:<nil>",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var invokeErr error
+			require.NotPanics(t, func() {
+				_, invokeErr = runnable.Invoke(ctx, "input", tt.opt)
+			})
+			require.ErrorContains(t, invokeErr, tt.want)
+		})
+	}
 }
 
 func TestCallOption(t *testing.T) {

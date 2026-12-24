@@ -270,7 +270,7 @@ func extractOption(nodes map[string]*chanCall, opts ...Option) (map[string][]any
 			}
 		}
 		for _, path := range opt.paths {
-			if len(path.path) == 0 {
+			if path == nil || len(path.path) == 0 {
 				return nil, fmt.Errorf("call option has designated an empty path")
 			}
 
@@ -293,9 +293,10 @@ func extractOption(nodes map[string]*chanCall, opts ...Option) (map[string][]any
 					optMap[curNodeKey] = append(optMap[curNodeKey], nOpt)
 				} else {
 					// designate to component
-					if curNode.action.optionType != reflect.TypeOf(opt.options[0]) { // assume that types of options are the same
-						return nil, fmt.Errorf("option type[%s] is different from which the designated node[%s] expects[%s]",
-							reflect.TypeOf(opt.options[0]).String(), path, curNode.action.optionType.String())
+					optionType := reflect.TypeOf(opt.options[0])
+					if curNode.action.optionType != optionType { // assume that types of options are the same
+						return nil, fmt.Errorf("option type[%v] is different from which the designated node[%s] expects[%v]",
+							optionType, path, curNode.action.optionType)
 					}
 					optMap[curNodeKey] = append(optMap[curNodeKey], opt.options...)
 				}
