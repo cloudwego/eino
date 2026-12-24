@@ -97,7 +97,7 @@ func NewRetriever(ctx context.Context, config *Config) (retriever.Retriever, err
 
 	return &routerRetriever{
 		retrievers: config.Retrievers,
-		router:     config.Router,
+		router:     router,
 		fusionFunc: fusion,
 	}, nil
 }
@@ -106,7 +106,7 @@ func NewRetriever(ctx context.Context, config *Config) (retriever.Retriever, err
 type Config struct {
 	// Retrievers is the retrievers to be used.
 	Retrievers map[string]retriever.Retriever
-	// Router is the function to route the query to the retrievers.
+	// Router selects retrievers for the query. If nil, all configured retrievers are used.
 	Router func(ctx context.Context, query string) ([]string, error)
 	// FusionFunc is the function to fuse the documents from the retrievers.
 	FusionFunc func(ctx context.Context, result map[string][]*schema.Document) ([]*schema.Document, error)

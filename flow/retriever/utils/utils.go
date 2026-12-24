@@ -46,16 +46,15 @@ func ConcurrentRetrieveWithCallback(ctx context.Context, tasks []*RetrieveTask) 
 	for i := range tasks {
 		wg.Add(1)
 		go func(ctx context.Context, t *RetrieveTask) {
-			ctx = ctxWithRetrieverRunInfo(ctx, t.Retriever)
-
+			defer wg.Done()
 			defer func() {
 				if e := recover(); e != nil {
 					t.Err = fmt.Errorf("retrieve panic, query: %s, error: %v", t.Query, e)
 					ctx = callbacks.OnError(ctx, t.Err)
 				}
-				wg.Done()
 			}()
 
+			ctx = ctxWithRetrieverRunInfo(ctx, t.Retriever)
 			ctx = callbacks.OnStart(ctx, t.Query)
 			docs, err := t.Retriever.Retrieve(ctx, t.Query, t.RetrieveOptions...)
 			if err != nil {
