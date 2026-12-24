@@ -142,8 +142,10 @@ func (o Option) deepCopy() Option {
 	copy(nHandler, o.handler)
 	nPaths := make([]*NodePath, len(o.paths))
 	for i, path := range o.paths {
-		nPath := *path
-		nPaths[i] = &nPath
+		if path != nil {
+			nPath := *path
+			nPaths[i] = &nPath
+		}
 	}
 	return Option{
 		options:     nOptions,
@@ -285,7 +287,7 @@ func convertOption[TOption any](opts ...any) ([]TOption, error) {
 	for i := range opts {
 		o, ok := opts[i].(TOption)
 		if !ok {
-			return nil, fmt.Errorf("unexpected component option type, expected:%s, actual:%s", reflect.TypeOf((*TOption)(nil)).Elem().String(), reflect.TypeOf(opts[i]).String())
+			return nil, fmt.Errorf("unexpected component option type, expected:%v, actual:%v", reflect.TypeOf((*TOption)(nil)).Elem(), reflect.TypeOf(opts[i]))
 		}
 		ret = append(ret, o)
 	}
