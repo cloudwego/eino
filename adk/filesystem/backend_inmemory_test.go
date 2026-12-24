@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -1874,6 +1875,35 @@ class UserService {
 		}
 	})
 
+}
+
+func TestGrepCollector_MultilineLineBoundaries(t *testing.T) {
+	const filePath = "/boundaries.txt"
+	lines := []string{"before", "start", "end", "following", "last", ""}
+	content := strings.Join(lines, "\n")
+
+	for _, tt := range []struct {
+		name      string
+		pattern   string
+		wantLines []int
+	}{
+		{name: "ends at newline", pattern: `start\nend\n`, wantLines: []int{2, 3}},
+		{name: "continues onto next line", pattern: `start\nend\nf`, wantLines: []int{2, 3, 4}},
+		{name: "ends at final newline", pattern: `last\n`, wantLines: []int{5}},
+		{name: "zero-width match at end of file", pattern: `\z`, wantLines: []int{6}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			matches := newGrepCollector().findMatches(filePath, content, regexp.MustCompile(tt.pattern), &GrepRequest{EnableMultiline: true})
+
+			want := make([]GrepMatch, 0, len(tt.wantLines))
+			for _, line := range tt.wantLines {
+				want = append(want, GrepMatch{Path: filePath, Line: line, Content: lines[line-1]})
+			}
+			if !reflect.DeepEqual(matches, want) {
+				t.Errorf("matches = %+v, want %+v", matches, want)
+			}
+		})
+	}
 }
 
 func TestInMemoryBackend_GrepRaw_EmptyFiles(t *testing.T) {
