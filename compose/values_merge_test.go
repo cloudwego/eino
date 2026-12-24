@@ -17,6 +17,7 @@
 package compose
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sort"
@@ -27,6 +28,54 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 )
+
+func TestMergeValuesRejectsUntypedNil(t *testing.T) {
+	value := map[string]string{"key": "value"}
+	for _, tt := range []struct {
+		name   string
+		values []any
+	}{
+		{name: "first input", values: []any{nil, value}},
+		{name: "second input", values: []any{value, nil}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := mergeValues(tt.values, nil)
+			require.ErrorContains(t, err, "cannot merge an untyped nil value")
+		})
+	}
+
+	merged, err := mergeValues([]any{map[string]string(nil), value}, nil)
+	require.NoError(t, err)
+	require.Equal(t, value, merged)
+}
+
+func TestMergeValuesReportsUnexpectedStreamInputType(t *testing.T) {
+	reader := schema.StreamReaderFromArray([]map[string]string{{"key": "value"}})
+	defer reader.Close()
+
+	_, err := mergeValues([]any{packStreamReader(reader), "unexpected"}, nil)
+	require.ErrorContains(t, err, "got: string")
+}
+
+func TestGraphFanInRejectsUntypedNilOutput(t *testing.T) {
+	ctx := context.Background()
+	graph := NewGraph[string, any]()
+	require.NoError(t, graph.AddLambdaNode("empty", InvokableLambda(
+		func(context.Context, string) (any, error) { return nil, nil },
+	)))
+	require.NoError(t, graph.AddLambdaNode("value", InvokableLambda(
+		func(context.Context, string) (any, error) { return map[string]string{"key": "value"}, nil },
+	)))
+	require.NoError(t, graph.AddEdge(START, "empty"))
+	require.NoError(t, graph.AddEdge(START, "value"))
+	require.NoError(t, graph.AddEdge("empty", END))
+	require.NoError(t, graph.AddEdge("value", END))
+	runnable, err := graph.Compile(ctx, WithNodeTriggerMode(AllPredecessor))
+	require.NoError(t, err)
+
+	_, err = runnable.Invoke(ctx, "input")
+	require.ErrorContains(t, err, "cannot merge an untyped nil value")
+}
 
 func Test_mergeValues(t *testing.T) {
 	t.Run("merge maps", func(t *testing.T) {

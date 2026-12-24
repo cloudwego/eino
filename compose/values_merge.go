@@ -37,8 +37,12 @@ type mergeOptions struct {
 
 // the caller should ensure len(vs) > 1
 func mergeValues(vs []any, opts *mergeOptions) (any, error) {
-	v0 := reflect.ValueOf(vs[0])
-	t0 := v0.Type()
+	for _, v := range vs {
+		if v == nil {
+			return nil, fmt.Errorf("(mergeValues) cannot merge an untyped nil value")
+		}
+	}
+	t0 := reflect.TypeOf(vs[0])
 
 	if fn := internal.GetMergeFunc(t0); fn != nil {
 		return fn(vs)
@@ -57,7 +61,7 @@ func mergeValues(vs []any, opts *mergeOptions) (any, error) {
 			sri, ok_ := vs[i+1].(streamReader)
 			if !ok_ {
 				return nil, fmt.Errorf("(mergeStream) unexpected type. "+
-					"expect: %v, got: %v", t0, reflect.TypeOf(vs[i]))
+					"expect: %v, got: %v", t0, reflect.TypeOf(vs[i+1]))
 			}
 
 			if st := sri.getChunkType(); st != t {
