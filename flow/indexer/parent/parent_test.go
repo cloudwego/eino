@@ -119,3 +119,39 @@ func deepCopyMap(in map[string]interface{}) map[string]interface{} {
 	}
 	return out
 }
+
+type fixedChunks []*schema.Document
+
+func (chunks fixedChunks) Transform(context.Context, []*schema.Document, ...document.TransformerOption) ([]*schema.Document, error) {
+	return chunks, nil
+}
+
+func TestParentIndexerSharedMetadata(t *testing.T) {
+	ctx := context.Background()
+	shared := map[string]any{"source": "manual"}
+	chunks := fixedChunks{{ID: "a", MetaData: shared}, {ID: "b", MetaData: shared}}
+	idx, err := NewIndexer(ctx, &Config{
+		Indexer:     &testIndexer{},
+		Transformer: chunks,
+		ParentIDKey: "parent",
+		SubIDGenerator: func(_ context.Context, parentID string, _ int) ([]string, error) {
+			return []string{parentID + "-0"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = idx.Store(ctx, []*schema.Document{{ID: "a"}, {ID: "b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"a", "b"} {
+		if chunks[i].MetaData["parent"] != id || chunks[i].MetaData["source"] != "manual" {
+			t.Errorf("unexpected metadata for chunk %d: %v", i, chunks[i].MetaData)
+		}
+	}
+	if _, ok := shared["parent"]; ok {
+		t.Fatal("parent ID leaked into the shared metadata")
+	}
+}

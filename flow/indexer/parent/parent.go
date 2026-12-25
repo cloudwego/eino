@@ -24,6 +24,7 @@ import (
 
 	"github.com/cloudwego/eino/components/document"
 	"github.com/cloudwego/eino/components/indexer"
+	"github.com/cloudwego/eino/internal/gmap"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -123,9 +124,8 @@ func (p *parentIndexer) Store(ctx context.Context, docs []*schema.Document, opts
 	currentID := subDocs[0].ID
 	startIdx := 0
 	for i, subDoc := range subDocs {
-		if subDoc.MetaData == nil {
-			subDoc.MetaData = make(map[string]any)
-		}
+		// A transformer may share a metadata map across chunks from different parents.
+		subDoc.MetaData = gmap.Concat(subDoc.MetaData)
 		subDoc.MetaData[p.parentIDKey] = subDoc.ID
 
 		if subDoc.ID == currentID {
