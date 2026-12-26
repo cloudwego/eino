@@ -173,7 +173,10 @@ func AppendAddressSegment(ctx context.Context, segType AddressSegmentType, segID
 	}
 
 	if !runCtx.isResumeTarget {
-		for id_, addr := range rInfo.id2Addr {
+		// Only requested descendants select their ancestors. A nil reply still
+		// counts as a request, but a sibling's pending interrupt does not.
+		for id_ := range rInfo.id2ResumeData {
+			addr := rInfo.id2Addr[id_]
 			if len(addr) > len(currentAddress) && addr[:len(currentAddress)].Equals(currentAddress) {
 				if !rInfo.id2ResumeDataUsed[id_] {
 					runCtx.isResumeTarget = true
