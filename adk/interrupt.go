@@ -300,6 +300,19 @@ func runnerSaveCheckPointImpl(
 	}
 
 	runCtx := getRunCtx(ctx)
+	if runCtx != nil && runCtx.Session != nil && runCtx.Session.valuesMtx != nil {
+		// Sibling agent tools can update the shared values while this one
+		// interrupts. Snapshot the map under its lock, then let gob invoke
+		// user encoders without holding the lock or detaching the live session.
+		session := runCtx.Session
+		runCtx = runCtx.deepCopy()
+		runCtx.Session = &runSession{
+			Values:      session.getValues(),
+			Events:      session.Events,
+			LaneEvents:  session.LaneEvents,
+			TypedEvents: session.TypedEvents,
+		}
+	}
 
 	id2Addr, id2State := core.SignalToPersistenceMaps(is)
 	info, infoDataStateID := compactRunnerCheckpointInfoData(info, is)
