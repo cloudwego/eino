@@ -360,6 +360,53 @@ func TestInterruptFunctionsPopulateInterruptContextsImmediately(t *testing.T) {
 	})
 }
 
+// checkpointValue lets the test publish a sibling update at a deterministic
+// boundary between two gob-encoded map entries, regardless of iteration order.
+type checkpointValue struct {
+	onEncode func()
+}
+
+func (v *checkpointValue) GobEncode() ([]byte, error) {
+	v.onEncode()
+	return []byte("before"), nil
+}
+
+func (*checkpointValue) GobDecode([]byte) error { return nil }
+
+func TestAgentToolCheckpointSnapshotsSharedSessionValues(t *testing.T) {
+	gob.Register(&checkpointValue{})
+	ctx, _ := initRunCtx(context.Background(), "parent", &AgentInput{})
+	var once sync.Once
+	value := &checkpointValue{onEncode: func() {
+		once.Do(func() {
+			AddSessionValues(ctx, map[string]any{"left": "after", "right": "after"})
+		})
+	}}
+	AddSessionValues(ctx, map[string]any{"left": value, "right": value})
+
+	child := &myAgent{runFn: func(ctx context.Context, _ *AgentInput, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+		iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+		gen.Send(Interrupt(ctx, "approval"))
+		gen.Close()
+		return iter
+	}}
+	invoker := NewAgentTool(ctx, child).(tool.InvokableTool)
+	_, err := invoker.InvokableRun(ctx, `{"request":"review"}`)
+	var signal *core.InterruptSignal
+	require.ErrorAs(t, err, &signal)
+	data, ok := signal.State.([]byte)
+	require.True(t, ok)
+
+	store := newResumeBridgeStore(bridgeCheckpointID, data)
+	_, restored, _, err := runnerLoadCheckPointImpl(store, context.Background(), bridgeCheckpointID)
+	require.NoError(t, err)
+	// The parent advances, but one checkpoint must never mix the two versions.
+	for _, key := range []string{"left", "right"} {
+		assert.IsType(t, &checkpointValue{}, restored.Session.Values[key])
+		assert.Equal(t, "after", GetSessionValues(ctx)[key])
+	}
+}
+
 func TestSimpleInterrupt(t *testing.T) {
 	data := "hello world"
 	agent := &myAgent{
