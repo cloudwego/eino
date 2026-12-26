@@ -2103,6 +2103,109 @@ func (s *deletableCheckpointStore) Delete(_ context.Context, key string) error {
 	return nil
 }
 
+type blockingTurnLoopStore struct {
+	*deletableCheckpointStore
+	loading chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingTurnLoopStore) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	close(s.loading)
+	select {
+	case <-s.release:
+		return s.deletableCheckpointStore.Get(ctx, key)
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+}
+
+func TestTurnLoop_StopBeforeResume_PreservesCheckpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	const id = "pending-resume"
+	store := &deletableCheckpointStore{turnLoopCheckpointStore: turnLoopCheckpointStore{m: make(map[string][]byte)}}
+	cfg := TurnLoopConfig[string, *schema.Message]{
+		Store:        store,
+		CheckpointID: id,
+		GenInput:     genInputConsumeFirst,
+		PrepareAgent: prepareAgent(&turnLoopInterruptAgent{interruptInfo: "approval_needed"}),
+	}
+	first := NewTurnLoop(cfg)
+	first.Push("interrupted")
+	first.Push("queued")
+	first.Run(ctx)
+	exit := first.Wait()
+	var interrupt *InterruptError
+	require.ErrorAs(t, exit.ExitReason, &interrupt)
+	require.Len(t, interrupt.InterruptContexts, 1)
+	require.NoError(t, exit.CheckpointErr)
+
+	blocked := &blockingTurnLoopStore{store, make(chan struct{}), make(chan struct{})}
+	cfg.Store = blocked
+	loop := NewTurnLoop(cfg)
+	loop.Push("before run")
+	loop.Run(ctx)
+	waitOrFail(t, blocked.loading, "checkpoint load did not start")
+	ok, _ := loop.Push("during load")
+	assert.True(t, ok)
+	loop.Stop()
+	ok, _ = loop.Push("late")
+	assert.False(t, ok)
+	close(blocked.release)
+
+	exit = loop.Wait()
+	require.NoError(t, exit.ExitReason)
+	assert.Equal(t, []string{"interrupted"}, exit.InterruptedItems)
+	assert.Equal(t, []string{"queued", "before run", "during load"}, exit.UnhandledItems)
+	assert.Equal(t, []string{"late"}, exit.TakeLateItems())
+	assert.True(t, exit.CheckpointAttempted)
+	require.NoError(t, exit.CheckpointErr)
+	assert.False(t, store.deleteCalled)
+	require.Contains(t, store.m, id)
+
+	// The next owner can still target the original approval and drain the queue once.
+	var replies []any
+	var processed []string
+	cfg.Store = store
+	cfg.GenInput = genInputConsumeAllWithMsg
+	cfg.GenResume = func(_ context.Context, _ *TurnLoop[string, *schema.Message], interrupted, unhandled, fresh []string) (*GenResumeResult[string, *schema.Message], error) {
+		assert.Equal(t, []string{"interrupted"}, interrupted)
+		assert.Equal(t, exit.UnhandledItems, unhandled)
+		assert.Empty(t, fresh)
+		return &GenResumeResult[string, *schema.Message]{
+			Consumed:     interrupted,
+			Remaining:    unhandled,
+			ResumeParams: &ResumeParams{Targets: map[string]any{interrupt.InterruptContexts[0].ID: "approved"}},
+		}, nil
+	}
+	cfg.PrepareAgent = func(_ context.Context, l *TurnLoop[string, *schema.Message], items []string) (Agent, error) {
+		return &myAgent{
+			name: "InterruptAgent",
+			resumeFn: func(_ context.Context, info *ResumeInfo, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+				assert.True(t, info.IsResumeTarget)
+				replies = append(replies, info.ResumeData)
+				iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+				gen.Close()
+				return iter
+			},
+			runFn: func(_ context.Context, _ *AgentInput, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+				processed = append(processed, items...)
+				l.Stop()
+				iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+				gen.Close()
+				return iter
+			},
+		}, nil
+	}
+	final := newAndRunTurnLoop(ctx, cfg).Wait()
+	require.NoError(t, final.ExitReason)
+	assert.Equal(t, []any{"approved"}, replies)
+	assert.Equal(t, exit.UnhandledItems, processed)
+	assert.Empty(t, final.UnhandledItems)
+	assert.False(t, final.CheckpointAttempted)
+	assert.NotContains(t, store.m, id)
+}
+
 func TestTurnLoop_CheckpointDeleter_CalledOnContextCancel(t *testing.T) {
 	ctx := context.Background()
 	store := &deletableCheckpointStore{
