@@ -77,15 +77,17 @@ func GetSourceName(err error) (string, bool) {
 // The capacity is the maximum number of items that can be buffered in the stream.
 // e.g.
 //
-//	sr, sw := schema.Pipe[string](3)
-//	go func() { // send data
+// sr, sw := schema.Pipe[int](3)
+// go func() { // send data
+//
 //		defer sw.Close()
-//		for i := 0; i < 10; i++ {
+//		for i := range 10 {
 //			sw.Send(i, nil)
 //		}
-//	}
+//	}()
 //
-//	defer sr.Close()
+// defer sr.Close()
+//
 //	for {
 //		chunk, err := sr.Recv()
 //		if errors.Is(err, io.EOF) {
