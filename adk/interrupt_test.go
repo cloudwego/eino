@@ -426,6 +426,62 @@ func TestSimpleInterrupt(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestParallelResumeTargetsOnlyRequestedSubtree(t *testing.T) {
+	ctx := context.Background()
+	branch := func(name string) Agent {
+		pause := func(ctx context.Context) *AsyncIterator[*AgentEvent] {
+			iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+			child := Interrupt(AppendAddressSegment(ctx, AddressSegmentTool, "review"), name)
+			gen.Send(CompositeInterrupt(ctx, "pending", name, child.Action.internalInterrupted))
+			gen.Close()
+			return iter
+		}
+		return &myAgent{
+			name: name,
+			runFn: func(ctx context.Context, _ *AgentInput, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+				return pause(ctx)
+			},
+			resumeFn: func(ctx context.Context, info *ResumeInfo, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+				assert.Equal(t, name, info.InterruptState)
+				if !info.IsResumeTarget {
+					return pause(ctx)
+				}
+				iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+				gen.Close()
+				return iter
+			},
+		}
+	}
+	agent, err := NewParallelAgent(ctx, &ParallelAgentConfig{
+		Name: "parallel", SubAgents: []Agent{branch("left"), branch("right")},
+	})
+	require.NoError(t, err)
+	config := RunnerConfig{Agent: agent, CheckPointStore: newMyStore()}
+	events := collectEvents(t, NewRunner(ctx, config).Query(ctx, "review", WithCheckPointID("cp")))
+	for i, name := range []string{"left", "right"} {
+		require.Len(t, events, 1)
+		require.NoError(t, events[0].Err)
+		require.NotNil(t, events[0].Action)
+		require.NotNil(t, events[0].Action.Interrupted)
+		pending := events[0].Action.Interrupted.InterruptContexts
+		require.Len(t, pending, 2-i)
+		var target string
+		for _, point := range pending {
+			if point.Info == name {
+				target = point.ID
+			}
+		}
+		require.NotEmpty(t, target)
+		// An explicit nil still selects the tool and its ancestors.
+		iter, err := NewRunner(ctx, config).ResumeWithParams(ctx, "cp", &ResumeParams{
+			Targets: map[string]any{target: nil},
+		})
+		require.NoError(t, err)
+		events = collectEvents(t, iter)
+	}
+	require.Empty(t, events)
+}
+
 func TestMultiAgentInterrupt(t *testing.T) {
 	ctx := context.Background()
 	sa1 := &myAgent{

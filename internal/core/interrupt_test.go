@@ -870,6 +870,41 @@ func TestAppendAddressSegment(t *testing.T) {
 	})
 }
 
+func TestDescendantResumeTarget(t *testing.T) {
+	leaf := Address{
+		{Type: AddressSegmentTool, ID: "review", SubID: "call1"},
+		{Type: AddressSegmentNode, ID: "approval"},
+	}
+	ctx := PopulateInterruptState(context.Background(),
+		map[string]Address{"approval": leaf}, map[string]InterruptState{"approval": {State: "pending"}})
+	parent := func(id string) context.Context {
+		return AppendAddressSegment(ctx, AddressSegmentTool, "review", id)
+	}
+
+	// Restoring an interrupt alone does not select it for targeted resumption.
+	target, _, _ := GetResumeContext[string](parent("call1"))
+	assert.False(t, target)
+
+	ctx = BatchResumeWithData(ctx, map[string]any{"approval": "answer"})
+	target, _, _ = GetResumeContext[string](parent("call2"))
+	assert.False(t, target)
+
+	selected := parent("call1")
+	target, hasData, _ := GetResumeContext[string](selected)
+	assert.True(t, target)
+	assert.False(t, hasData)
+
+	child := AppendAddressSegment(selected, AddressSegmentNode, "approval", "")
+	target, hasData, value := GetResumeContext[string](child)
+	assert.True(t, target)
+	assert.True(t, hasData)
+	assert.Equal(t, "answer", value)
+
+	// Re-entering the same tool after delivery must not consume the reply again.
+	target, _, _ = GetResumeContext[string](parent("call1"))
+	assert.False(t, target)
+}
+
 func TestPopulateInterruptState(t *testing.T) {
 	// Test Case 1: Populate with matching address
 	t.Run("PopulateMatchingAddress", func(t *testing.T) {
