@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	"github.com/eino-contrib/jsonschema"
@@ -234,9 +235,10 @@ func snakeToCamel(s string) string {
 
 	parts := strings.Split(s, "_")
 
-	for i := 0; i < len(parts); i++ {
-		if len(parts[i]) > 0 {
-			parts[i] = strings.ToUpper(string(parts[i][0])) + strings.ToLower(parts[i][1:])
+	for i, part := range parts {
+		if part != "" {
+			_, size := utf8.DecodeRuneInString(part)
+			parts[i] = strings.ToUpper(part[:size]) + strings.ToLower(part[size:])
 		}
 	}
 

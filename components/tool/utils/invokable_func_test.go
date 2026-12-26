@@ -334,6 +334,12 @@ func TestSnakeToCamel(t *testing.T) {
 		assert.Equal(t, "HttpHost", snakeToCamel("_HTTP_HOST_"))
 	})
 
+	t.Run("unicode_word_initials", func(t *testing.T) {
+		assert.Equal(t, "天气查询", snakeToCamel("天气_查询"))
+		assert.Equal(t, "CityÉcole", snakeToCamel("city_éCOLE"))
+		assert.Equal(t, "𠮷野Search", snakeToCamel("𠮷野_search"))
+	})
+
 	t.Run("underscore_case", func(t *testing.T) {
 		assert.Equal(t, "", snakeToCamel("_"))
 	})
