@@ -78,6 +78,7 @@ func GetSourceName(err error) (string, bool) {
 // e.g.
 //
 // sr, sw := schema.Pipe[int](3)
+//
 // go func() { // send data
 //
 //		defer sw.Close()
