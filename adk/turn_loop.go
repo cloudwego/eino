@@ -1996,6 +1996,14 @@ func (l *TurnLoop[T, M]) cleanup(ctx context.Context) {
 	atomic.StoreInt32(&l.stopped, 1)
 
 	unhandled := l.buffer.TakeAll()
+	// Stop can commit while Get is in flight, before the loop takes ownership
+	// of the pending resume. Keep the interrupted turn separate from queued work.
+	if pr := l.pendingResume; pr != nil {
+		l.checkPointRunnerBytes = pr.resumeBytes
+		l.interruptedItems = pr.interrupted
+		unhandled = append(append(pr.unhandled, pr.newItems...), unhandled...)
+		l.pendingResume = nil
+	}
 	checkpointID := l.config.CheckpointID
 	isIdle := len(l.checkPointRunnerBytes) == 0 && len(unhandled) == 0 && len(l.interruptedItems) == 0
 
