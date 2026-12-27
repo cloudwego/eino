@@ -659,8 +659,13 @@ func cancelAtTransition(ctx context.Context, info string, state any) *AgentEvent
 // intact when a workflow is cancelled at a transition with a pending child interrupt.
 // It carries no interrupt signal, so the Runner persists no new checkpoint; the saved
 // child's approval IDs stay resumable instead of being dropped by a leaf interrupt.
+//
+// The cancellation is marked handled BEFORE the error is emitted: the cancel wrapper
+// runs a deferred markDone when the event drains, and emitting the error unmarked would
+// let markDone set stateDone first, making the caller's handle.Wait() report
+// ErrExecutionEnded instead of a successful cancellation.
 func newPreservedChildCancelEvent(cancelCtx *cancelContext, childInfo *InterruptInfo) *AgentEvent {
-	cancelErr := cancelCtx.createCancelError()
+	cancelErr, _ := cancelCtx.createAndMarkCancelHandled()
 	if childInfo != nil {
 		cancelErr.InterruptContexts = childInfo.InterruptContexts
 	}
