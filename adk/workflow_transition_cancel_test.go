@@ -126,11 +126,13 @@ func runCancelResumeScenario(t *testing.T, wf ResumableAgent, ticket *transition
 	// Fresh cancel context; CancelAfterToolCalls closes cancelChan (honoured at
 	// the transition boundary) without firing an immediate graph interrupt.
 	cancelOpt, cancelFn := WithCancel()
-	_, _ = cancelFn(WithAgentCancelMode(CancelAfterToolCalls))
+	handle, _ := cancelFn(WithAgentCancelMode(CancelAfterToolCalls))
 	it2, err := runner.Resume(ctx, "cp-1", cancelOpt)
 	require.NoError(t, err)
 	_, err2, wasCancel := drainTransitionCancelEvents(it2)
 	require.True(t, wasCancel, "expected a CancelError from the cancel-resume, got err=%v", err2)
+	// The caller must see a successful cancellation, not "execution ended".
+	require.NoError(t, handle.Wait(), "handle.Wait() should report a successful cancellation")
 	// The cancel must not have dispatched the pending child.
 	require.Equal(t, int32(0), atomic.LoadInt32(&ticket.resumeCount), "cancel fired before dispatch; ticket must not be resumed yet")
 
