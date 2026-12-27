@@ -40,27 +40,38 @@ var rrf = func(ctx context.Context, result map[string][]*schema.Document) ([]*sc
 		}
 	}
 
-	docRankMap := make(map[string]float64)
-	docMap := make(map[string]*schema.Document)
-	for _, v := range result {
-		for i := range v {
-			docMap[v[i].ID] = v[i]
-			if _, ok := docRankMap[v[i].ID]; !ok {
-				docRankMap[v[i].ID] = 1.0 / float64(i+60)
-			} else {
-				docRankMap[v[i].ID] += 1.0 / float64(i+60)
+	type documentKey struct{ id, content string }
+	type rankedDocument struct {
+		doc   *schema.Document
+		score float64
+	}
+	positions := make(map[documentKey]int)
+	var ranked []rankedDocument
+	for _, docs := range result {
+		for i, doc := range docs {
+			key := documentKey{id: doc.ID}
+			if doc.ID == "" {
+				key.content = doc.Content
 			}
+			pos, ok := positions[key]
+			if !ok {
+				pos = len(ranked)
+				positions[key] = pos
+				ranked = append(ranked, rankedDocument{})
+			}
+			ranked[pos].doc = doc
+			ranked[pos].score += 1.0 / float64(i+60)
 		}
 	}
-	docList := make([]*schema.Document, 0, len(docMap))
-	for id := range docMap {
-		docList = append(docList, docMap[id])
-	}
 
-	sort.Slice(docList, func(i, j int) bool {
-		return docRankMap[docList[i].ID] > docRankMap[docList[j].ID]
+	sort.Slice(ranked, func(i, j int) bool {
+		return ranked[i].score > ranked[j].score
 	})
 
+	docList := make([]*schema.Document, len(ranked))
+	for i, entry := range ranked {
+		docList[i] = entry.doc
+	}
 	return docList, nil
 }
 
@@ -109,6 +120,8 @@ type Config struct {
 	// Router is the function to route the query to the retrievers.
 	Router func(ctx context.Context, query string) ([]string, error)
 	// FusionFunc is the function to fuse the documents from the retrievers.
+	// The default reciprocal rank fusion groups documents by ID, or by
+	// content when no ID is available.
 	FusionFunc func(ctx context.Context, result map[string][]*schema.Document) ([]*schema.Document, error)
 }
 
