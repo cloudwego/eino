@@ -201,6 +201,14 @@ func (a *workflowAgent) runSequential(ctx context.Context,
 		// Transition boundaries are always safe to cancel at — no sub-agent
 		// work is in progress, so any cancel mode is honoured.
 		if cancelCtx := getCancelContext(ctx); cancelCtx != nil && cancelCtx.shouldCancel() {
+			// Preserve a pending child interrupt: a leaf interrupt here would overwrite
+			// the checkpoint and drop the child's approval ID, re-running it on next resume.
+			if seqState != nil && info != nil && info.InterruptInfo != nil {
+				if wfInfo, ok := info.Data.(*WorkflowInterruptInfo); ok && wfInfo != nil && wfInfo.SequentialInterruptInfo != nil {
+					generator.Send(newPreservedChildCancelEvent(cancelCtx, wfInfo.SequentialInterruptInfo))
+					return nil
+				}
+			}
 			state := &sequentialWorkflowState{InterruptIndex: i}
 			event := cancelAtTransition(ctx, "Sequential workflow cancel at transition", state)
 			generator.Send(event)
@@ -355,6 +363,14 @@ func (a *workflowAgent) runLoop(ctx context.Context, generator *AsyncGenerator[*
 			subAgent := a.subAgents[j]
 
 			if cancelCtx := getCancelContext(ctx); cancelCtx != nil && cancelCtx.shouldCancel() {
+				// Preserve a pending child interrupt; a leaf interrupt would overwrite the
+				// checkpoint and drop the child's approval ID (duplicate re-run on resume).
+				if loopState != nil && resumeInfo != nil && resumeInfo.InterruptInfo != nil {
+					if wfInfo, ok := resumeInfo.Data.(*WorkflowInterruptInfo); ok && wfInfo != nil && wfInfo.SequentialInterruptInfo != nil {
+						generator.Send(newPreservedChildCancelEvent(cancelCtx, wfInfo.SequentialInterruptInfo))
+						return nil
+					}
+				}
 				state := &loopWorkflowState{LoopIterations: i, SubAgentIndex: j}
 				event := cancelAtTransition(ctx, "Loop workflow cancel at transition", state)
 				generator.Send(event)
@@ -510,6 +526,20 @@ func (a *workflowAgent) runParallel(ctx context.Context, generator *AsyncGenerat
 	// Cancel check before spawning parallel goroutines. No sub-agent work
 	// is in progress, so any cancel mode is honoured at this boundary.
 	if cancelCtx := getCancelContext(ctx); cancelCtx != nil && cancelCtx.shouldCancel() {
+		// Preserve pending child interrupts; a leaf interrupt would overwrite the
+		// checkpoint, drop approval IDs and break the next resume.
+		if parState != nil && len(agentNames) > 0 && resumeInfo != nil && resumeInfo.InterruptInfo != nil {
+			if wfInfo, ok := resumeInfo.Data.(*WorkflowInterruptInfo); ok && wfInfo != nil && len(wfInfo.ParallelInterruptInfo) > 0 {
+				var combined []*InterruptCtx
+				for _, ci := range wfInfo.ParallelInterruptInfo {
+					if ci != nil {
+						combined = append(combined, ci.InterruptContexts...)
+					}
+				}
+				generator.Send(newPreservedChildCancelEvent(cancelCtx, &InterruptInfo{InterruptContexts: combined}))
+				return nil
+			}
+		}
 		state := &parallelWorkflowState{}
 		event := cancelAtTransition(ctx, "Parallel workflow cancel before spawn", state)
 		generator.Send(event)
@@ -623,6 +653,23 @@ func cancelAtTransition(ctx context.Context, info string, state any) *AgentEvent
 			internalInterrupted: is,
 		},
 	}
+}
+
+// newPreservedChildCancelEvent builds a CancelError that leaves the stored checkpoint
+// intact when a workflow is cancelled at a transition with a pending child interrupt.
+// It carries no interrupt signal, so the Runner persists no new checkpoint; the saved
+// child's approval IDs stay resumable instead of being dropped by a leaf interrupt.
+//
+// The cancellation is marked handled BEFORE the error is emitted: the cancel wrapper
+// runs a deferred markDone when the event drains, and emitting the error unmarked would
+// let markDone set stateDone first, making the caller's handle.Wait() report
+// ErrExecutionEnded instead of a successful cancellation.
+func newPreservedChildCancelEvent(cancelCtx *cancelContext, childInfo *InterruptInfo) *AgentEvent {
+	cancelErr, _ := cancelCtx.createAndMarkCancelHandled()
+	if childInfo != nil {
+		cancelErr.InterruptContexts = childInfo.InterruptContexts
+	}
+	return &AgentEvent{Err: cancelErr}
 }
 
 // SequentialAgentConfig is the configuration for NewSequentialAgent.
