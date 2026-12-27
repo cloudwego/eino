@@ -132,3 +132,22 @@ func TestRRF(t *testing.T) {
 		t.Fatal("rrf fail")
 	}
 }
+
+func TestRRFWithoutDocumentIDs(t *testing.T) {
+	// The same passage ranks second in both lists. It should outrank
+	// either first hit, even when a document ID matches its text.
+	input := map[string][]*schema.Document{
+		"lexical": {{Content: "first"}, {Content: "shared"}, {ID: "copy", Content: "old"}},
+		"vector":  {{ID: "shared", Content: "second"}, {Content: "shared"}, {ID: "copy", Content: "new"}},
+	}
+	docs, err := rrf(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(docs) != 4 || docs[0].Content != "shared" || docs[0].ID != "" {
+		t.Fatalf("expected four documents with the shared passage first, got %v", docs)
+	}
+	if docs[1].ID != "copy" {
+		t.Fatalf("expected both versions of copy to contribute to its rank, got %v", docs)
+	}
+}
