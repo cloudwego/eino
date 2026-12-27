@@ -126,25 +126,22 @@ func (cfg *loaderConfig) load(ctx context.Context) (string, error) {
 	var omitted []string          // top-level files not loaded because the budget ran out
 	seen := make(map[string]bool) // dedup across all files and imports
 
-	for i, filePath := range l.files {
-		if l.stopped {
-			// The budget was exhausted by an earlier file; the rest never load.
-			for _, p := range l.files[i:] {
-				omitted = append(omitted, filepath.Clean(p))
+	for _, filePath := range l.files {
+		if !l.stopped {
+			files, err := l.loadFile(ctx, filePath, 0, make(map[string]bool), seen)
+			if err != nil {
+				return "", fmt.Errorf("failed to load %q: %w", filePath, err)
 			}
-			break
+			parts = append(parts, files...)
 		}
 
-		before := len(parts)
-		files, err := l.loadFile(ctx, filePath, 0, make(map[string]bool), seen)
-		if err != nil {
-			return "", fmt.Errorf("failed to load %q: %w", filePath, err)
-		}
-		parts = append(parts, files...)
-
-		// This file crossed the budget and was dropped whole (truncated files stay in parts).
-		if l.stopped && len(parts) == before {
-			omitted = append(omitted, filepath.Clean(filePath))
+		// A later top-level file may already have been loaded via @import.
+		if l.stopped {
+			p := filepath.Clean(filePath)
+			if !seen[p] {
+				omitted = append(omitted, p)
+				seen[p] = true
+			}
 		}
 	}
 
@@ -159,17 +156,17 @@ func (cfg *loaderConfig) load(ctx context.Context) (string, error) {
 func (l *loader) loadFile(ctx context.Context, filePath string, depth int, visited map[string]bool, seen map[string]bool) ([]loadedFile, error) {
 	filePath = filepath.Clean(filePath)
 
-	if depth > maxImportDepth {
-		l.onWarning(filePath, fmt.Errorf("@import depth exceeds maximum of %d", maxImportDepth))
-		return nil, nil
-	}
-
 	if visited[filePath] {
 		l.onWarning(filePath, fmt.Errorf("circular @import detected"))
 		return nil, nil
 	}
 
 	if seen[filePath] {
+		return nil, nil
+	}
+
+	if depth > maxImportDepth {
+		l.onWarning(filePath, fmt.Errorf("@import depth exceeds maximum of %d", maxImportDepth))
 		return nil, nil
 	}
 
@@ -188,9 +185,8 @@ func (l *loader) loadFile(ctx context.Context, filePath string, depth int, visit
 	if fileContent != nil {
 		content = fileContent.Content
 	}
-	seen[filePath] = true
-
 	if content == "" {
+		seen[filePath] = true
 		return nil, nil
 	}
 
@@ -198,6 +194,7 @@ func (l *loader) loadFile(ctx context.Context, filePath string, depth int, visit
 	if content == "" { // dropped whole by the cumulative budget
 		return nil, nil
 	}
+	seen[filePath] = true
 
 	// Only scan for @imports when the file was kept in full; a truncated file has
 	// hit a byte cap, so pulling in more content would defeat the cap.
@@ -289,10 +286,6 @@ func (l *loader) collectImports(ctx context.Context, hostPath, content string, d
 		importPath := rawPath
 		if !filepath.IsAbs(importPath) {
 			importPath = filepath.Join(dir, importPath)
-		}
-
-		if seen[importPath] {
-			continue
 		}
 
 		files, err := l.loadFile(ctx, importPath, depth+1, visited, seen)

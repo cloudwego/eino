@@ -1257,6 +1257,51 @@ func TestLoader_CircularImportSkipped(t *testing.T) {
 	}
 }
 
+func TestLoader_WarnsOnCyclesButNotRepeatedImports(t *testing.T) {
+	b := newMemBackend()
+	b.set("a.md", "@b.md @shared.md")
+	b.set("b.md", "@shared.md @./a.md")
+	b.set("shared.md", "common rules")
+
+	var warnings []string
+	l := newLoaderConfig(b, []string{"a.md"}, 0, 0, func(path string, err error) {
+		warnings = append(warnings, path+": "+err.Error())
+	})
+	content, err := l.load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "a.md: circular @import") {
+		t.Fatalf("expected only a cycle warning for a.md, got %v", warnings)
+	}
+	if strings.Count(content, "common rules") != 1 {
+		t.Fatalf("expected shared.md once, got %q", content)
+	}
+}
+
+func TestLoader_OmittedNoticeAfterImport(t *testing.T) {
+	b := newMemBackend()
+	b.set("a.md", "@b.md")
+	b.set("b.md", "rules")
+	files := []string{"a.md", "./b.md", "c.md", "./c.md"}
+	for _, tt := range []struct {
+		budget  int
+		omitted []string
+	}{
+		{len("@b.md") + len("rules"), []string{"c.md"}},
+		{len("@b.md") + 1, []string{"b.md", "c.md"}},
+	} {
+		l := newLoaderConfig(b, files, tt.budget, 0, nil)
+		content, err := l.load(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(content, omittedNotice(tt.omitted)) {
+			t.Errorf("budget %d: expected only %v omitted, got %q", tt.budget, tt.omitted, content)
+		}
+	}
+}
+
 func TestLoader_DepthExceededSkipped(t *testing.T) {
 	b := newMemBackend()
 	// Create a chain that exceeds maxImportDepth (5)
