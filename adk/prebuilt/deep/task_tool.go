@@ -113,6 +113,9 @@ func typedNewTaskTool[M adk.MessageType](
 
 	for _, a := range subAgents {
 		name := a.Name(ctx)
+		if _, exists := t.subAgents[name]; exists {
+			return nil, fmt.Errorf("duplicate sub-agent name: %s", name)
+		}
 		it, err := assertAgentTool(adk.NewTypedAgentTool(ctx, a))
 		if err != nil {
 			return nil, err

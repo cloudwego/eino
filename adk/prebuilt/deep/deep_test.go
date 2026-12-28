@@ -698,3 +698,62 @@ func (s *sessionCaptureAgent) Run(ctx context.Context, input *adk.AgentInput, op
 	}()
 	return it
 }
+
+func TestDeepRejectsDuplicateSubAgentNames(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name                   string
+		subAgents              []adk.Agent
+		withoutGeneralSubAgent bool
+		wantDuplicate          string
+	}{
+		{
+			name: "duplicate custom agents",
+			subAgents: []adk.Agent{
+				&myAgent{name: "research", desc: "research products"},
+				&myAgent{name: "research", desc: "research literature"},
+			},
+			withoutGeneralSubAgent: true,
+			wantDuplicate:          "research",
+		},
+		{
+			name:          "custom agent collides with built-in",
+			subAgents:     []adk.Agent{&myAgent{name: generalAgentName, desc: "custom general agent"}},
+			wantDuplicate: generalAgentName,
+		},
+		{
+			name:                   "custom general agent replaces disabled built-in",
+			subAgents:              []adk.Agent{&myAgent{name: generalAgentName, desc: "custom general agent"}},
+			withoutGeneralSubAgent: true,
+		},
+		{
+			name:      "unique custom and built-in",
+			subAgents: []adk.Agent{&myAgent{name: "research", desc: "research literature"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cm := mockModel.NewMockToolCallingChatModel(ctrl)
+			cm.EXPECT().WithTools(gomock.Any()).Return(cm, nil).AnyTimes()
+			agent, err := New(ctx, &Config{
+				Name:                   "deep",
+				Description:            "deep agent",
+				Instruction:            "test",
+				ChatModel:              cm,
+				SubAgents:              tt.subAgents,
+				WithoutWriteTodos:      true,
+				WithoutGeneralSubAgent: tt.withoutGeneralSubAgent,
+			})
+			if tt.wantDuplicate != "" {
+				assert.Nil(t, agent)
+				if assert.Error(t, err) {
+					assert.Contains(t, err.Error(), tt.wantDuplicate)
+				}
+			} else {
+				assert.NoError(t, err)
+				assert.NotNil(t, agent)
+			}
+		})
+	}
+}
