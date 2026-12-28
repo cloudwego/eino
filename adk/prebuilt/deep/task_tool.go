@@ -44,9 +44,10 @@ func typedTaskToolMiddleware[M adk.MessageType](
 	maxIteration int,
 	middlewares []adk.AgentMiddleware,
 	handlers []adk.TypedChatModelAgentMiddleware[M],
+	modelRetryConfig *adk.TypedModelRetryConfig[M],
 	modelFailoverConfig *adk.ModelFailoverConfig[M],
 ) (adk.TypedChatModelAgentMiddleware[M], error) {
-	t, err := typedNewTaskTool(ctx, taskToolDescriptionGenerator, subAgents, withoutGeneralSubAgent, cm, instruction, toolsConfig, maxIteration, middlewares, handlers, modelFailoverConfig)
+	t, err := typedNewTaskTool(ctx, taskToolDescriptionGenerator, subAgents, withoutGeneralSubAgent, cm, instruction, toolsConfig, maxIteration, middlewares, handlers, modelRetryConfig, modelFailoverConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +71,7 @@ func typedNewTaskTool[M adk.MessageType](
 	maxIteration int,
 	middlewares []adk.AgentMiddleware,
 	handlers []adk.TypedChatModelAgentMiddleware[M],
+	modelRetryConfig *adk.TypedModelRetryConfig[M],
 	modelFailoverConfig *adk.ModelFailoverConfig[M],
 ) (tool.InvokableTool, error) {
 	t := &typedTaskTool[M]{
@@ -97,6 +99,7 @@ func typedNewTaskTool[M adk.MessageType](
 			Middlewares:         middlewares,
 			Handlers:            handlers,
 			GenModelInput:       typedGenModelInput[M],
+			ModelRetryConfig:    modelRetryConfig,
 			ModelFailoverConfig: modelFailoverConfig,
 		})
 		if err != nil {

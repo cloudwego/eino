@@ -96,6 +96,8 @@ type TypedConfig[M adk.MessageType] struct {
 	// See adk.ChatModelAgentMiddleware documentation for when to use Handlers vs Middlewares.
 	Handlers []adk.TypedChatModelAgentMiddleware[M]
 
+	// ModelRetryConfig configures model retry behavior and is also propagated to the
+	// built-in general-purpose sub-agent.
 	ModelRetryConfig *adk.TypedModelRetryConfig[M]
 	// ModelFailoverConfig configures failover behavior for the ChatModel.
 	// When set, the agent will automatically fail over to alternative models on errors.
@@ -140,6 +142,7 @@ func NewTyped[M adk.MessageType](ctx context.Context, cfg *TypedConfig[M]) (adk.
 			cfg.MaxIteration,
 			cfg.Middlewares,
 			append(handlers, cfg.Handlers...),
+			cfg.ModelRetryConfig,
 			cfg.ModelFailoverConfig,
 		)
 		if err != nil {
