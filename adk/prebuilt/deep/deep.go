@@ -57,6 +57,8 @@ type TypedConfig[M adk.MessageType] struct {
 	Instruction string
 	// SubAgents are specialized agents that can be invoked by the agent.
 	// For M = *schema.AgenticMessage, only agentic sub-agents are accepted.
+	// Each name must be unique, including the built-in "general-purpose" agent
+	// when WithoutGeneralSubAgent is false.
 	SubAgents []adk.TypedAgent[M]
 	// ToolsConfig provides the tools and tool-calling configurations available for the agent to invoke.
 	ToolsConfig adk.ToolsConfig
