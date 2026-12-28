@@ -18,10 +18,12 @@ package deep
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
@@ -697,4 +699,73 @@ func (s *sessionCaptureAgent) Run(ctx context.Context, input *adk.AgentInput, op
 		s.captureSession(adk.GetSessionValues(ctx))
 	}()
 	return it
+}
+
+func TestDeepGeneralSubAgentUsesModelRetry(t *testing.T) {
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	cm := mockModel.NewMockToolCallingChatModel(ctrl)
+	cm.EXPECT().WithTools(gomock.Any()).Return(cm, nil).AnyTimes()
+	retryErr := errors.New("temporary model failure")
+	var calls int32
+	cm.EXPECT().Generate(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+			switch atomic.AddInt32(&calls, 1) {
+			case 1:
+				return schema.AssistantMessage("", []schema.ToolCall{{
+					ID:   "task-1",
+					Type: "function",
+					Function: schema.FunctionCall{
+						Name:      taskToolName,
+						Arguments: `{"subagent_type":"general-purpose","description":"Research"}`,
+					},
+				}}), nil
+			case 2:
+				return nil, retryErr
+			case 3:
+				return schema.AssistantMessage("subagent succeeded", nil), nil
+			default:
+				return schema.AssistantMessage("parent done", nil), nil
+			}
+		}).AnyTimes()
+
+	agent, err := New(ctx, &Config{
+		Name:              "deep",
+		Description:       "deep agent",
+		Instruction:       "test",
+		ChatModel:         cm,
+		WithoutWriteTodos: true,
+		ModelRetryConfig: &adk.ModelRetryConfig{
+			MaxRetries: 1,
+			ShouldRetry: func(_ context.Context, retryCtx *adk.RetryContext) *adk.RetryDecision {
+				return &adk.RetryDecision{Retry: errors.Is(retryCtx.Err, retryErr)}
+			},
+			BackoffFunc: func(context.Context, int) time.Duration { return 0 },
+		},
+	})
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: agent})
+	iter := runner.Run(ctx, []adk.Message{schema.UserMessage("research")})
+	var responses []string
+	for {
+		event, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if event.Err != nil {
+			t.Errorf("run failed: %v", event.Err)
+			continue
+		}
+		if event.Output != nil && event.Output.MessageOutput != nil {
+			msg := event.Output.MessageOutput.Message
+			if msg != nil {
+				responses = append(responses, msg.Content)
+			}
+		}
+	}
+	assert.Contains(t, responses, "parent done")
+	assert.Equal(t, int32(4), atomic.LoadInt32(&calls))
 }
