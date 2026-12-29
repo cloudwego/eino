@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/cloudwego/eino/components/model"
@@ -987,6 +988,114 @@ func TestHandlerErrorHandling(t *testing.T) {
 		assert.Error(t, gotErr)
 		assert.Contains(t, gotErr.Error(), "BeforeAgent failed")
 	})
+}
+
+func TestBeforeAgentCannotSendInterruptEvent(t *testing.T) {
+	ctx := context.Background()
+	cm := &myModel{messages: []*schema.Message{schema.AssistantMessage("model output", nil)}}
+	agent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name:        "TestAgent",
+		Description: "Test agent",
+		Model:       cm,
+		Handlers: []ChatModelAgentMiddleware{
+			&testBeforeAgentHandler{fn: func(ctx context.Context, runCtx *ChatModelAgentContext) (context.Context, *ChatModelAgentContext, error) {
+				return ctx, runCtx, SendEvent(ctx, StatefulInterrupt(ctx, "approval required", "pending"))
+			}},
+		},
+	})
+	require.NoError(t, err)
+
+	store := newMyStore()
+	runner := NewRunner(ctx, RunnerConfig{Agent: agent, CheckPointStore: store})
+	iter := runner.Query(ctx, "test", WithCheckPointID("approval"))
+	event, ok := iter.Next()
+	require.True(t, ok)
+	assert.ErrorContains(t, event.Err, "interrupt")
+	assert.Nil(t, event.Action)
+	_, ok = iter.Next()
+	require.False(t, ok)
+	assert.Zero(t, cm.times)
+	_, exists, err := store.Get(ctx, "approval")
+	require.NoError(t, err)
+	assert.False(t, exists)
+}
+
+func TestBeforeModelRewriteStateInterruptResume(t *testing.T) {
+	t.Run("generate", func(t *testing.T) {
+		testBeforeModelRewriteStateInterruptResume(t, false)
+	})
+	t.Run("stream", func(t *testing.T) {
+		testBeforeModelRewriteStateInterruptResume(t, true)
+	})
+}
+
+func testBeforeModelRewriteStateInterruptResume(t *testing.T, streaming bool) {
+	t.Helper()
+	ctx := context.Background()
+	cm := mockModel.NewMockToolCallingChatModel(gomock.NewController(t))
+	answer := schema.AssistantMessage("model output", nil)
+	agent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name:        "TestAgent",
+		Description: "Test agent",
+		Model:       cm,
+		Handlers: []ChatModelAgentMiddleware{
+			&testBeforeModelRewriteStateHandler{fn: func(ctx context.Context, state *ChatModelAgentState, _ *ModelContext) (context.Context, *ChatModelAgentState, error) {
+				wasInterrupted, hasState, saved := compose.GetInterruptState[string](ctx)
+				if !wasInterrupted {
+					return ctx, state, compose.StatefulInterrupt(ctx, "approval required", "pending")
+				}
+				targeted, hasData, approval := compose.GetResumeContext[string](ctx)
+				if !hasState || saved != "pending" || !targeted || !hasData || approval != "approved" {
+					return ctx, state, fmt.Errorf("missing saved approval state or resume data")
+				}
+				return ctx, state, nil
+			}},
+		},
+	})
+	require.NoError(t, err)
+
+	runner := NewRunner(ctx, RunnerConfig{
+		Agent:           agent,
+		EnableStreaming: streaming,
+		CheckPointStore: newMyStore(),
+	})
+	iter := runner.Query(ctx, "test", WithCheckPointID("approval"))
+	event, ok := iter.Next()
+	require.True(t, ok)
+	require.NoError(t, event.Err)
+	require.NotNil(t, event.Action)
+	require.NotNil(t, event.Action.Interrupted)
+	interrupts := event.Action.Interrupted.InterruptContexts
+	require.Len(t, interrupts, 1)
+	require.Equal(t, "approval required", interrupts[0].Info)
+	_, ok = iter.Next()
+	require.False(t, ok)
+
+	if streaming {
+		cm.EXPECT().Stream(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(schema.StreamReaderFromArray([]*schema.Message{answer}), nil).Times(1)
+	} else {
+		cm.EXPECT().Generate(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(answer, nil).Times(1)
+	}
+	iter, err = runner.ResumeWithParams(ctx, "approval", &ResumeParams{
+		Targets: map[string]any{interrupts[0].ID: "approved"},
+	})
+	require.NoError(t, err)
+	event, ok = iter.Next()
+	require.True(t, ok)
+	require.NoError(t, event.Err)
+	require.NotNil(t, event.Output)
+	require.NotNil(t, event.Output.MessageOutput)
+	msg := event.Output.MessageOutput.Message
+	if streaming {
+		msg, err = concatMessageStream(event.Output.MessageOutput.MessageStream)
+		require.NoError(t, err)
+	}
+	require.NotNil(t, msg)
+	require.Equal(t, "model output", msg.Content)
+	_, ok = iter.Next()
+	require.False(t, ok)
 }
 
 type namedTool struct {
