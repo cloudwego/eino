@@ -41,7 +41,7 @@ func TestMediaFileID(t *testing.T) {
 				{Type: ChatMessagePartTypeImageURL, Image: &MessageInputImage{MessagePartCommon: common}},
 				{Type: ChatMessagePartTypeAudioURL, Audio: &MessageInputAudio{MessagePartCommon: common}},
 				{Type: ChatMessagePartTypeVideoURL, Video: &MessageInputVideo{MessagePartCommon: common}},
-				{Type: ChatMessagePartTypeFileURL, File: &MessageInputFile{MessagePartCommon: common}},
+				{Type: ChatMessagePartTypeFileURL, File: &MessageInputFile{MessagePartCommon: common, Name: format.template + ".pdf"}},
 			}}
 			formatted, err := msg.Format(context.Background(), map[string]any{"file_id": fileID}, format.typ)
 			require.NoError(t, err)
@@ -51,6 +51,8 @@ func TestMediaFileID(t *testing.T) {
 				require.Equal(t, fileID, *source)
 			}
 			require.Equal(t, format.template, *msg.UserInputMultiContent[0].Image.FileID)
+			require.Equal(t, fileID+".pdf", parts[3].File.Name)
+			require.Equal(t, format.template+".pdf", msg.UserInputMultiContent[3].File.Name)
 			require.Contains(t, formatted[0].String(), "file_id="+fileID)
 			data, err := json.Marshal(formatted[0])
 			require.NoError(t, err)
@@ -63,7 +65,7 @@ func TestMediaFileID(t *testing.T) {
 				NewContentBlock(&UserInputImage{FileID: format.template}),
 				NewContentBlock(&UserInputAudio{FileID: format.template}),
 				NewContentBlock(&UserInputVideo{FileID: format.template}),
-				NewContentBlock(&UserInputFile{FileID: format.template}),
+				NewContentBlock(&UserInputFile{FileID: format.template, Name: format.template + ".pdf"}),
 			}}
 			agenticFormatted, err := agentic.Format(context.Background(), map[string]any{"file_id": fileID}, format.typ)
 			require.NoError(t, err)
@@ -72,6 +74,7 @@ func TestMediaFileID(t *testing.T) {
 				require.Equal(t, fileID, source)
 			}
 			require.Equal(t, format.template, agentic.ContentBlocks[0].UserInputImage.FileID)
+			require.Equal(t, blocks[3].UserInputFile.Name, parts[3].File.Name)
 			require.Contains(t, agenticFormatted[0].String(), "file_id: "+fileID)
 			data, err = json.Marshal(agenticFormatted[0])
 			require.NoError(t, err)
@@ -80,6 +83,19 @@ func TestMediaFileID(t *testing.T) {
 			require.Equal(t, agenticFormatted[0], &restoredAgentic)
 		})
 	}
+}
+
+func TestMessageFileNameMissingVariable(t *testing.T) {
+	fileID := "{{.id}}"
+	msg := &Message{Role: User, UserInputMultiContent: []MessageInputPart{
+		{Type: ChatMessagePartTypeFileURL, File: &MessageInputFile{
+			MessagePartCommon: MessagePartCommon{FileID: &fileID},
+			Name:              "{{.name}}.pdf",
+		}},
+	}}
+	_, err := msg.Format(context.Background(), map[string]any{"id": "file-1"}, GoTemplate)
+	require.ErrorContains(t, err, "name")
+	require.Equal(t, "{{.id}}", *msg.UserInputMultiContent[0].File.FileID)
 }
 
 func TestToolResultFileID(t *testing.T) {

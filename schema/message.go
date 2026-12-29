@@ -810,6 +810,12 @@ func formatUserInputMultiContent(userInputMultiContent []MessageInputPart, vs ma
 			}
 			media := *uimc.File
 			media.MessagePartCommon = common
+			if media.Name != "" {
+				media.Name, err = formatContent(media.Name, vs, formatType)
+				if err != nil {
+					return nil, err
+				}
+			}
 			copiedUIMC[i].File = &media
 		}
 	}
