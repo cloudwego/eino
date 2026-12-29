@@ -139,6 +139,7 @@ type ChatModelAgentContext struct {
 type TypedChatModelAgentMiddleware[M MessageType] interface {
 	// BeforeAgent is called before each agent run, allowing modification of
 	// the agent's instruction and tools configuration.
+	// It runs outside the graph and cannot suspend execution with a checkpoint.
 	BeforeAgent(ctx context.Context, runCtx *ChatModelAgentContext) (context.Context, *ChatModelAgentContext, error)
 
 	// AfterAgent is called after the agent run reaches a successful terminal state.
@@ -168,6 +169,13 @@ type TypedChatModelAgentMiddleware[M MessageType] interface {
 	//
 	// This is the recommended place to modify messages and tools before a model call.
 	// Changes here are persisted in state and reflected in subsequent iterations.
+	//
+	// To pause before the model call, return [compose.StatefulInterrupt] as the
+	// error and run the agent with a Runner checkpoint store and checkpoint ID.
+	// On resume, the model node runs its pre-model handlers again from the
+	// beginning. The handler can read its saved state with
+	// [compose.GetInterruptState] and targeted resume data with
+	// [compose.GetResumeContext].
 	BeforeModelRewriteState(ctx context.Context, state *TypedChatModelAgentState[M], mc *TypedModelContext[M]) (context.Context, *TypedChatModelAgentState[M], error)
 
 	// AfterModelRewriteState is called after each model invocation.
@@ -399,7 +407,10 @@ func DeleteRunLocalValue(ctx context.Context, key string) error {
 // This allows TypedChatModelAgentMiddleware implementations to emit custom events that will be
 // received by the caller iterating over the agent's event stream.
 //
-// Note: TypedSendEvent is a pure transport — it does NOT auto-assign message IDs.
+// TypedSendEvent rejects interrupt actions. To suspend before a model call,
+// return a [compose.StatefulInterrupt] error from BeforeModelRewriteState.
+//
+// TypedSendEvent does not assign message IDs.
 // Framework-created messages (model output, tool results) receive IDs automatically
 // via internal wrapper layers. If your middleware constructs its own messages, call
 // EnsureMessageID before sending to assign an ID.
@@ -411,6 +422,10 @@ func TypedSendEvent[M MessageType](ctx context.Context, event *TypedAgentEvent[M
 	if execCtx == nil || execCtx.generator == nil {
 		return fmt.Errorf("TypedSendEvent failed: must be called within a ChatModelAgent Run() or Resume() execution context")
 	}
+	if event != nil && event.Action != nil &&
+		(event.Action.Interrupted != nil || event.Action.internalInterrupted != nil) {
+		return fmt.Errorf("TypedSendEvent cannot send an interrupt action")
+	}
 
 	execCtx.send(event)
 	return nil
@@ -418,7 +433,8 @@ func TypedSendEvent[M MessageType](ctx context.Context, event *TypedAgentEvent[M
 
 // SendEvent sends a custom AgentEvent to the event stream during agent execution.
 // This allows ChatModelAgentMiddleware implementations to emit custom events that will be
-// received by the caller iterating over the agent's event stream.
+// received by the caller iterating over the agent's event stream. It rejects
+// interrupt actions, as described in [TypedSendEvent].
 //
 // This function can only be called from within a ChatModelAgentMiddleware during agent execution.
 // Returns an error if called outside of an agent execution context.
