@@ -529,24 +529,16 @@ func typedPopToolGenAction[M MessageType](ctx context.Context, toolName string) 
 
 	var action *AgentAction
 	_ = compose.ProcessState(ctx, func(ctx context.Context, st *typedState[M]) error {
-		if len(toolCallID) > 0 {
-			if a := st.popToolGenAction(toolCallID); a != nil {
-				action = a
-				return nil
-			}
-		}
-
 		if position > 0 {
-			// A tool name may also be a sibling's model-provided call ID.
-			// A known position is authoritative even when no action was set.
 			action = st.CallsByPosition.Actions[position]
 			delete(st.CallsByPosition.Actions, position)
-			return nil
+		} else if toolCallID != "" {
+			action = st.popToolGenAction(toolCallID)
 		}
-		if a := st.popToolGenAction(toolName); a != nil {
-			action = a
+		// A new action supersedes an old name-keyed action on resume.
+		if legacy := st.popLegacyToolAction(toolName, position); action == nil {
+			action = legacy
 		}
-
 		return nil
 	})
 

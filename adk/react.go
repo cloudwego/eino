@@ -157,6 +157,35 @@ func (s *typedState[M]) setDirectToolCall(id string, position int) {
 	s.CallsByPosition.ReturnDirectly = position
 }
 
+// visitToolCalls counts only function calls, in the same order as ToolsNode.
+func visitToolCalls[M MessageType](msg M, visit func(position int, id, name string)) {
+	switch m := any(msg).(type) {
+	case Message:
+		for i, call := range m.ToolCalls {
+			visit(i+1, call.ID, call.Function.Name)
+		}
+	case AgenticMessage:
+		position := 0
+		for _, block := range m.ContentBlocks {
+			if block == nil || block.Type != schema.ContentBlockTypeFunctionToolCall || block.FunctionToolCall == nil {
+				continue
+			}
+			position++
+			visit(position, block.FunctionToolCall.CallID, block.FunctionToolCall.Name)
+		}
+	}
+}
+
+func (s *typedState[M]) selectDirectTool(msg M, tools map[string]bool) {
+	if len(tools) > 0 {
+		visitToolCalls(msg, func(position int, id, name string) {
+			if _, ok := tools[name]; ok {
+				s.setDirectToolCall(id, position)
+			}
+		})
+	}
+}
+
 func (s *typedState[M]) getToolGenActions() map[string]*AgentAction {
 	return s.ToolGenActions
 }
@@ -175,6 +204,49 @@ func (s *typedState[M]) popToolGenAction(key string) *AgentAction {
 	action := s.ToolGenActions[key]
 	delete(s.ToolGenActions, key)
 	return action
+}
+
+func (s *typedState[M]) setToolCallAction(key string, position int, action *AgentAction) {
+	if position == 0 {
+		s.setToolGenAction(key, action)
+		return
+	}
+	if s.CallsByPosition.Actions == nil {
+		s.CallsByPosition.Actions = make(map[int]*AgentAction)
+	}
+	s.CallsByPosition.Actions[position] = action
+}
+
+// Older checkpoints stored actions for ID-less calls under the tool name.
+// A sibling with an ID can use the same tool or even have that name as its ID.
+func (s *typedState[M]) popLegacyToolAction(name string, position int) *AgentAction {
+	if s.ToolGenActions[name] == nil {
+		return nil
+	}
+	if n := len(s.Messages); n > 0 {
+		var matches, anonymous int
+		var reserved bool
+		visitToolCalls(s.Messages[n-1], func(_ int, id, toolName string) {
+			if id == name {
+				reserved = true
+			}
+			if toolName == name {
+				matches++
+				if id == "" {
+					anonymous++
+				}
+			}
+		})
+		if reserved || (anonymous == 1 && position == 0) {
+			return nil
+		}
+		if matches > 1 && anonymous != 1 {
+			// Ambiguous old entries must not leak into a later batch.
+			delete(s.ToolGenActions, name)
+			return nil
+		}
+	}
+	return s.popToolGenAction(name)
 }
 
 func (s *typedState[M]) setToolMsgID(toolName, callID, msgID string) {
@@ -347,19 +419,15 @@ func SetToolReturnDirectly(ctx context.Context) error {
 //     on ChatModelAgent's internal State to store and pop actions, which is not
 //     available in other agent types.
 func SendToolGenAction(ctx context.Context, toolName string, action *AgentAction) error {
-	callID, position := currentToolCall(ctx)
-	return compose.ProcessState(ctx, func(_ context.Context, st *State) error {
-		if position > 0 {
-			if st.CallsByPosition.Actions == nil {
-				st.CallsByPosition.Actions = make(map[int]*AgentAction)
-			}
-			st.CallsByPosition.Actions[position] = action
-			return nil
-		}
-		if callID == "" {
-			callID = toolName
-		}
-		st.setToolGenAction(callID, action)
+	key, position := currentToolCall(ctx)
+	if key == "" {
+		key = toolName
+	}
+	// Select the nearest ChatModelAgent even if a parent uses a different message type.
+	return compose.ProcessState(ctx, func(_ context.Context, st interface {
+		setToolCallAction(string, int, *AgentAction)
+	}) error {
+		st.setToolCallAction(key, position, action)
 		return nil
 	})
 }
@@ -499,14 +567,7 @@ func newReact(ctx context.Context, config *reactConfig) (reactGraph, error) {
 		if execCtx := getTypedChatModelAgentExecCtx[*schema.Message](ctx); execCtx != nil && len(execCtx.runtimeReturnDirectly) > 0 {
 			returnDirectly = execCtx.runtimeReturnDirectly
 		}
-		if len(returnDirectly) > 0 {
-			for i := range input.ToolCalls {
-				toolName := input.ToolCalls[i].Function.Name
-				if _, ok := returnDirectly[toolName]; ok {
-					st.setDirectToolCall(input.ToolCalls[i].ID, i+1)
-				}
-			}
-		}
+		st.selectDirectTool(input, returnDirectly)
 		return input, nil
 	}
 	toolPostHandle := func(ctx context.Context, out *schema.StreamReader[[]*schema.Message], st *State) (*schema.StreamReader[[]*schema.Message], error) {
@@ -741,18 +802,7 @@ func newAgenticReact(ctx context.Context, config *agenticReactConfig) (agenticRe
 		if execCtx := getTypedChatModelAgentExecCtx[*schema.AgenticMessage](ctx); execCtx != nil && len(execCtx.runtimeReturnDirectly) > 0 {
 			returnDirectly = execCtx.runtimeReturnDirectly
 		}
-		if len(returnDirectly) > 0 {
-			position := 0
-			for _, block := range input.ContentBlocks {
-				if block == nil || block.Type != schema.ContentBlockTypeFunctionToolCall || block.FunctionToolCall == nil {
-					continue
-				}
-				position++
-				if _, ok := returnDirectly[block.FunctionToolCall.Name]; ok {
-					st.setDirectToolCall(block.FunctionToolCall.CallID, position)
-				}
-			}
-		}
+		st.selectDirectTool(input, returnDirectly)
 		return input, nil
 	}
 	toolPostHandle := func(ctx context.Context, out *schema.StreamReader[[]*schema.AgenticMessage], st *agenticState) (*schema.StreamReader[[]*schema.AgenticMessage], error) {

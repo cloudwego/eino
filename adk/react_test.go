@@ -93,6 +93,33 @@ func TestDirectToolCallCheckpoint(t *testing.T) {
 	require.True(t, restored.directToolCall().matches("", 2))
 }
 
+func TestLegacyToolActionWithMissingID(t *testing.T) {
+	action := &AgentAction{CustomizedAction: "resume"}
+	state := func(ids ...string) *State {
+		var calls []schema.ToolCall
+		for _, id := range ids {
+			calls = append(calls, schema.ToolCall{ID: id, Function: schema.FunctionCall{Name: "lookup"}})
+		}
+		return &State{
+			Messages:       []Message{schema.AssistantMessage("", calls)},
+			ToolGenActions: map[string]*AgentAction{"lookup": action},
+		}
+	}
+
+	s := state("named", "")
+	require.Nil(t, s.popLegacyToolAction("lookup", 0))
+	require.Same(t, action, s.popLegacyToolAction("lookup", 2))
+	require.Empty(t, s.ToolGenActions)
+
+	s = state("lookup", "")
+	require.Nil(t, s.popLegacyToolAction("lookup", 2))
+	require.Same(t, action, s.popToolGenAction("lookup"))
+
+	s = state("", "")
+	require.Nil(t, s.popLegacyToolAction("lookup", 1))
+	require.Empty(t, s.ToolGenActions)
+}
+
 func TestStateGetToolGenActions(t *testing.T) {
 	st := &State{
 		ToolGenActions: map[string]*AgentAction{
