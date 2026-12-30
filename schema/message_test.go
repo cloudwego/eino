@@ -949,6 +949,146 @@ func TestConcatMessage(t *testing.T) {
 	})
 }
 
+func TestConcatMessagesUnindexedToolCall(t *testing.T) {
+	msgs := []*Message{
+		AssistantMessage("", []ToolCall{{ID: "call_1", Type: "function", Function: FunctionCall{Name: "tool1"}}}),
+		AssistantMessage("", []ToolCall{{Type: "function", Function: FunctionCall{Arguments: "{"}}}),
+		AssistantMessage("", []ToolCall{{Type: "function", Function: FunctionCall{Arguments: `"x": "y"`}}}),
+		AssistantMessage("", []ToolCall{{Type: "function", Function: FunctionCall{Arguments: "}"}}}),
+	}
+
+	got, err := ConcatMessages(msgs)
+	assert.NoError(t, err)
+	assert.Equal(t, AssistantMessage("", []ToolCall{{
+		ID: "call_1", Type: "function", Function: FunctionCall{Name: "tool1", Arguments: `{"x": "y"}`},
+	}}), got)
+
+	msgs[1].ToolCalls[0].Function.Arguments = " \n"
+	msgs[2].ToolCalls[0].Function.Arguments = "{\"x\":\"\xe4"
+	msgs[3].ToolCalls[0].Function.Arguments = "\xb8\xad\"}"
+	msgs[3].ResponseMeta = &ResponseMeta{FinishReason: "tool_calls"}
+	got, err = ConcatMessages(msgs)
+	assert.NoError(t, err)
+	assert.Equal(t, []ToolCall{{
+		ID: "call_1", Type: "function", Function: FunctionCall{Name: "tool1", Arguments: " \n" + `{"x":"中"}`},
+	}}, got.ToolCalls)
+}
+
+func TestConcatMessagesUnindexedToolCallExtra(t *testing.T) {
+	first := AssistantMessage("", []ToolCall{{
+		ID: "call_1", Function: FunctionCall{Name: "tool1", Arguments: " \t{"}, Extra: map[string]any{"signature": "a"},
+	}})
+	last := AssistantMessage("", []ToolCall{{
+		Type: "function", Function: FunctionCall{Arguments: `"x":1}`}, Extra: map[string]any{"signature": "b"},
+	}})
+
+	got, err := ConcatMessages([]*Message{first, last})
+	assert.NoError(t, err)
+	assert.Equal(t, AssistantMessage("", []ToolCall{{
+		ID: "call_1", Type: "function", Function: FunctionCall{Name: "tool1", Arguments: " \t{" + `"x":1}`},
+		Extra: map[string]any{"signature": "ab"},
+	}}), got)
+	assert.Equal(t, ToolCall{
+		ID: "call_1", Function: FunctionCall{Name: "tool1", Arguments: " \t{"}, Extra: map[string]any{"signature": "a"},
+	}, first.ToolCalls[0])
+	assert.Equal(t, map[string]any{"signature": "b"}, last.ToolCalls[0].Extra)
+
+	last.ToolCalls[0].Extra["signature"] = 42
+	_, err = ConcatMessages([]*Message{first, last})
+	assert.ErrorContains(t, err, "failed to concat tool call extra")
+
+	last.ToolCalls[0].Extra = nil
+	got, err = ConcatMessages([]*Message{first, last})
+	assert.NoError(t, err)
+	got.ToolCalls[0].Extra["signature"] = "changed"
+	assert.Equal(t, map[string]any{"signature": "a"}, first.ToolCalls[0].Extra)
+
+	first.ToolCalls[0].Extra = map[string]any{}
+	got, err = ConcatMessages([]*Message{first, last})
+	assert.NoError(t, err)
+	assert.Nil(t, got.ToolCalls[0].Extra)
+	assert.Equal(t, map[string]any{}, first.ToolCalls[0].Extra)
+}
+
+func TestConcatMessagesKeepsAmbiguousToolCallsSeparate(t *testing.T) {
+	head := ToolCall{ID: "call_1", Type: "function", Function: FunctionCall{Name: "tool1"}}
+	complete := head
+	complete.Function.Arguments = "{}"
+	other := ToolCall{ID: "call_2", Function: FunctionCall{Name: "tool2", Arguments: "{}"}}
+	part := ToolCall{Function: FunctionCall{Arguments: "{}"}}
+	for _, tt := range []struct {
+		name  string
+		calls []ToolCall
+	}{
+		{"complete call", []ToolCall{complete, part}},
+		{"complete call with trailing space", []ToolCall{complete, {Function: FunctionCall{Arguments: " "}}}},
+		{"multiple objects", []ToolCall{head, part, part}},
+		{"non-object", []ToolCall{head, {Function: FunctionCall{Arguments: "[]"}}}},
+		{"invalid arguments", []ToolCall{head, {Function: FunctionCall{Arguments: "{]"}}}},
+		{"truncated object", []ToolCall{head, {Function: FunctionCall{Arguments: `{"x":1`}}}},
+		{"truncated UTF-8", []ToolCall{head, {Function: FunctionCall{Arguments: "{\"x\":\"\xe4\xb8\"}"}}}},
+		{"whitespace alone", []ToolCall{head, {Function: FunctionCall{Arguments: " "}}}},
+		{"multiple calls", []ToolCall{head, part, other}},
+		{"independent calls", []ToolCall{complete, other}},
+		{"repeated id", []ToolCall{head, {ID: head.ID, Function: part.Function}}},
+		{"repeated name", []ToolCall{head, {Function: FunctionCall{Name: "tool1", Arguments: "{}"}}}},
+		{"mixed indexes", []ToolCall{head, {Index: generic.PtrOf(0), Function: part.Function}}},
+		{"different type", []ToolCall{head, {Type: "other", Function: part.Function}}},
+		{"missing id", []ToolCall{{Function: head.Function}, part}},
+		{"missing name", []ToolCall{{ID: head.ID}, part}},
+		{"empty chunk", []ToolCall{head, {}, part}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var msgs []*Message
+			for _, call := range tt.calls {
+				msgs = append(msgs, AssistantMessage("", []ToolCall{call}))
+			}
+			got, err := ConcatMessages(msgs)
+			assert.NoError(t, err)
+			assert.Equal(t, AssistantMessage("", tt.calls), got)
+		})
+	}
+
+	t.Run("same message", func(t *testing.T) {
+		msg := AssistantMessage("", []ToolCall{head, part})
+		got, err := ConcatMessages([]*Message{msg})
+		assert.NoError(t, err)
+		assert.Equal(t, msg, got)
+	})
+
+	t.Run("truncated stream", func(t *testing.T) {
+		fragment := ToolCall{Function: FunctionCall{Arguments: `{"x":1`}}
+		last := AssistantMessage("", []ToolCall{fragment})
+		last.ResponseMeta = &ResponseMeta{FinishReason: "length"}
+		got, err := ConcatMessages([]*Message{AssistantMessage("", []ToolCall{head}), last})
+		assert.NoError(t, err)
+		assert.Equal(t, []ToolCall{head, fragment}, got.ToolCalls)
+	})
+
+	t.Run("call after finish", func(t *testing.T) {
+		first := AssistantMessage("", []ToolCall{head})
+		first.ResponseMeta = &ResponseMeta{FinishReason: "stop"}
+		got, err := ConcatMessages([]*Message{first, AssistantMessage("", []ToolCall{part})})
+		assert.NoError(t, err)
+		assert.Equal(t, []ToolCall{head, part}, got.ToolCalls)
+	})
+
+	for _, reason := range []string{"length", "content_filter", "MAX_TOKENS", "unknown"} {
+		t.Run(reason, func(t *testing.T) {
+			for _, tail := range []bool{false, true} {
+				msgs := []*Message{AssistantMessage("", []ToolCall{head}), AssistantMessage("", []ToolCall{part})}
+				if tail {
+					msgs = append(msgs, AssistantMessage("", nil))
+				}
+				msgs[len(msgs)-1].ResponseMeta = &ResponseMeta{FinishReason: reason}
+				got, err := ConcatMessages(msgs)
+				assert.NoError(t, err)
+				assert.Equal(t, []ToolCall{head, part}, got.ToolCalls)
+			}
+		})
+	}
+}
+
 func TestConcatToolCalls(t *testing.T) {
 	t.Run("atomic_field_in_first_chunk", func(t *testing.T) {
 		givenToolCalls := []ToolCall{

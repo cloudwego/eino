@@ -18,6 +18,7 @@ package schema
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"reflect"
@@ -25,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"text/template"
+	"unicode/utf8"
 
 	"github.com/nikolalohinski/gonja"
 	"github.com/nikolalohinski/gonja/config"
@@ -1294,6 +1296,77 @@ func mergeToolTextParts(group []ToolOutputPart) (ToolOutputPart, error) {
 	}, nil
 }
 
+// Some models omit the index when streaming a single function call. Only
+// accept anonymous argument fragments following one identified call, and
+// never join calls in the same message or across a response boundary.
+func concatMessageToolCalls(msgs []*Message, chunks []ToolCall) ([]ToolCall, error) {
+	if len(chunks) < 2 || chunks[0].Index != nil || chunks[0].ID == "" || chunks[0].Function.Name == "" {
+		return concatToolCalls(chunks)
+	}
+	for _, chunk := range chunks[1:] {
+		if chunk.Index != nil || chunk.ID != "" || chunk.Function.Name != "" || chunk.Function.Arguments == "" {
+			return concatToolCalls(chunks)
+		}
+	}
+	finished := false
+	for _, msg := range msgs {
+		if len(msg.ToolCalls) > 1 || (finished && len(msg.ToolCalls) > 0) {
+			return concatToolCalls(chunks)
+		}
+		if msg.ResponseMeta != nil && msg.ResponseMeta.FinishReason != "" {
+			// Only infer a call on a normal finish. Some models send the
+			// finish reason in a separate message after the last argument.
+			reason := msg.ResponseMeta.FinishReason
+			if !strings.EqualFold(reason, "stop") && !strings.EqualFold(reason, "tool_calls") {
+				return concatToolCalls(chunks)
+			}
+			finished = true
+		}
+	}
+
+	first := chunks[0]
+	if first.Function.Arguments != "" && json.Valid([]byte(first.Function.Arguments)) {
+		return concatToolCalls(chunks)
+	}
+	var args strings.Builder
+	var extras []map[string]any
+	for _, chunk := range chunks {
+		if chunk.Type != "" {
+			if chunk.Type != "function" {
+				return concatToolCalls(chunks)
+			}
+			first.Type = chunk.Type
+		}
+		args.WriteString(chunk.Function.Arguments)
+		if len(chunk.Extra) > 0 {
+			extras = append(extras, chunk.Extra)
+		}
+	}
+	// Validate only after joining: chunks can split a UTF-8 character.
+	joined := args.String()
+	if !strings.HasPrefix(strings.TrimLeft(joined, " \t\r\n"), "{") || !utf8.ValidString(joined) || !json.Valid([]byte(joined)) {
+		return concatToolCalls(chunks)
+	}
+	first.Function.Arguments = joined
+	if err := setMergedToolCallExtra(&first, extras); err != nil {
+		return nil, err
+	}
+	return []ToolCall{first}, nil
+}
+
+func setMergedToolCallExtra(call *ToolCall, extras []map[string]any) error {
+	if len(extras) == 0 {
+		call.Extra = nil
+		return nil
+	}
+	extra, err := concatExtra(extras)
+	if err != nil {
+		return fmt.Errorf("failed to concat tool call extra: %w", err)
+	}
+	call.Extra = extra
+	return nil
+}
+
 func concatToolCalls(chunks []ToolCall) ([]ToolCall, error) {
 	var merged []ToolCall
 	m := make(map[int][]int)
@@ -1361,13 +1434,8 @@ func concatToolCalls(chunks []ToolCall) ([]ToolCall, error) {
 		toolCall.Type = toolType
 		toolCall.Function.Name = toolName
 		toolCall.Function.Arguments = args.String()
-		toolCall.Extra = nil
-		if len(extraList) > 0 {
-			var err error
-			toolCall.Extra, err = concatExtra(extraList)
-			if err != nil {
-				return nil, fmt.Errorf("failed to concat tool call extra: %w", err)
-			}
+		if err := setMergedToolCallExtra(&toolCall, extraList); err != nil {
+			return nil, err
 		}
 
 		merged = append(merged, toolCall)
@@ -1650,8 +1718,10 @@ func concatExtra(extraList []map[string]any) (map[string]any, error) {
 	return internal.ConcatItems(extraList)
 }
 
-// ConcatMessages concat messages with the same role and name.
-// It will concat tool calls with the same index.
+// ConcatMessages concatenates messages with the same role and name.
+// Tool call chunks with the same index are merged. If all indexes are
+// absent, anonymous fragments in subsequent messages can complete a single
+// named function call with an ID if the arguments form one JSON object.
 // It will return an error if the messages have different roles or names.
 // It's useful for concatenating messages from a stream.
 // e.g.
@@ -1824,7 +1894,7 @@ func ConcatMessages(msgs []*Message) (*Message, error) {
 	}
 
 	if len(toolCalls) > 0 {
-		merged, err := concatToolCalls(toolCalls)
+		merged, err := concatMessageToolCalls(msgs, toolCalls)
 		if err != nil {
 			return nil, err
 		}
