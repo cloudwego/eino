@@ -380,8 +380,8 @@ func stateV080ToState(sc *stateV080) *State {
 // It supports both Message and AgenticMessage agents and returns an error when
 // called outside a ChatModelAgent tool execution context.
 func SetToolReturnDirectly(ctx context.Context) error {
-	callID, position := currentToolCall(ctx)
-	if callID == "" && position == 0 {
+	callID, position, nested := currentToolCall(ctx)
+	if nested || (callID == "" && position == 0) {
 		return errors.New("SetToolReturnDirectly must be called within a ChatModelAgent tool execution")
 	}
 	if getTypedChatModelAgentExecCtx[*schema.Message](ctx) == nil &&
@@ -411,6 +411,8 @@ func SetToolReturnDirectly(ctx context.Context) error {
 //     available, it is used as the key to support concurrent calls of the same
 //     tool with different parameters. Otherwise the position in the tool batch
 //     is used, falling back to toolName outside a batch.
+//   - A plain ToolsNode nested inside a tool has no agent event of its own.
+//     Actions from that inner node are ignored.
 //   - The stored action is ephemeral and will be popped and attached to the tool
 //     event when the tool finishes (including streaming completion).
 //
@@ -419,7 +421,11 @@ func SetToolReturnDirectly(ctx context.Context) error {
 //     on ChatModelAgent's internal State to store and pop actions, which is not
 //     available in other agent types.
 func SendToolGenAction(ctx context.Context, toolName string, action *AgentAction) error {
-	key, position := currentToolCall(ctx)
+	key, position, nested := currentToolCall(ctx)
+	if nested {
+		// A nested ToolsNode cannot attach an action to its caller's batch.
+		return nil
+	}
 	if key == "" {
 		key = toolName
 	}
@@ -599,6 +605,9 @@ func newReact(ctx context.Context, config *reactConfig) (reactGraph, error) {
 				}
 				st.Messages = append(st.Messages, msg)
 			}
+			// A fallback can complete a call without passing through the event sender.
+			// Discard unclaimed actions only after the whole batch has completed.
+			st.CallsByPosition.Actions = nil
 			return nil
 		})
 
@@ -831,6 +840,9 @@ func newAgenticReact(ctx context.Context, config *agenticReactConfig) (agenticRe
 				}
 				st.Messages = append(st.Messages, msg)
 			}
+			// A fallback can complete a call without passing through the event sender.
+			// Discard unclaimed actions only after the whole batch has completed.
+			st.CallsByPosition.Actions = nil
 			return nil
 		})
 

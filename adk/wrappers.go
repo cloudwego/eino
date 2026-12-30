@@ -517,15 +517,16 @@ func EnsureMessageID[M MessageType](msg M) {
 	}
 }
 
-func currentToolCall(ctx context.Context) (id string, position int) {
+func currentToolCall(ctx context.Context) (id string, position int, nested bool) {
+	position, nested = core.ToolCallPosition(ctx)
 	if id = compose.GetToolCallID(ctx); id != "" {
-		return id, 0
+		position = 0
 	}
-	return "", core.ToolCallPosition(ctx)
+	return id, position, nested
 }
 
 func typedPopToolGenAction[M MessageType](ctx context.Context, toolName string) *AgentAction {
-	toolCallID, position := currentToolCall(ctx)
+	toolCallID, position, _ := currentToolCall(ctx)
 
 	var action *AgentAction
 	_ = compose.ProcessState(ctx, func(ctx context.Context, st *typedState[M]) error {
@@ -853,7 +854,7 @@ func typedToolEnhancedStreamEvent[M MessageType](callID, toolName, toolMsgID str
 }
 
 func sendToolResultEvent[M MessageType](ctx context.Context, toolCtx *ToolContext, msgID string, event *TypedAgentEvent[M]) {
-	position := core.ToolCallPosition(ctx)
+	position, _ := core.ToolCallPosition(ctx)
 	_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
 		if toolCtx.CallID == "" && position > 0 {
 			if st.CallsByPosition.MessageIDs == nil {

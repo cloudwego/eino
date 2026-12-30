@@ -20,17 +20,31 @@ import "context"
 
 type toolCallPositionKey struct{}
 
-// WithToolCallPosition distinguishes calls without a model ID within a ToolsNode
-// batch. The one-based position follows input order, independent of scheduling.
-func WithToolCallPosition(ctx context.Context, id string, position int) context.Context {
-	if id != "" {
-		return ctx
-	}
-	return context.WithValue(ctx, toolCallPositionKey{}, position)
+type toolCallPosition struct {
+	index  int
+	nested bool
 }
 
-// ToolCallPosition returns the position of an ID-less call, or zero outside one.
-func ToolCallPosition(ctx context.Context) int {
-	position, _ := ctx.Value(toolCallPositionKey{}).(int)
-	return position
+// WithAgentToolScope starts a new scope even when an agent runs inside a tool.
+func WithAgentToolScope(ctx context.Context) context.Context {
+	return context.WithValue(ctx, toolCallPositionKey{}, toolCallPosition{})
+}
+
+// WithToolCallPosition records input order for this agent's immediate ToolsNode.
+// A plain ToolsNode invoked by a tool has no corresponding agent event of its own.
+func WithToolCallPosition(ctx context.Context, position int) context.Context {
+	parent, ok := ctx.Value(toolCallPositionKey{}).(toolCallPosition)
+	if !ok || parent.nested {
+		return ctx
+	}
+	return context.WithValue(ctx, toolCallPositionKey{}, toolCallPosition{
+		index: position, nested: parent.index != 0,
+	})
+}
+
+// ToolCallPosition returns the one-based position and whether the call is
+// inside another tool in the same agent.
+func ToolCallPosition(ctx context.Context) (int, bool) {
+	p, _ := ctx.Value(toolCallPositionKey{}).(toolCallPosition)
+	return p.index, p.nested
 }

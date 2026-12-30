@@ -35,6 +35,7 @@ import (
 	"github.com/cloudwego/eino/components/prompt"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
+	"github.com/cloudwego/eino/internal/core"
 	"github.com/cloudwego/eino/internal/safe"
 	"github.com/cloudwego/eino/schema"
 )
@@ -73,7 +74,7 @@ type chatModelAgentExecCtx = typedChatModelAgentExecCtx[*schema.Message]
 type typedChatModelAgentExecCtxKey[M MessageType] struct{}
 
 func withTypedChatModelAgentExecCtx[M MessageType](ctx context.Context, execCtx *typedChatModelAgentExecCtx[M]) context.Context {
-	return context.WithValue(ctx, typedChatModelAgentExecCtxKey[M]{}, execCtx)
+	return context.WithValue(core.WithAgentToolScope(ctx), typedChatModelAgentExecCtxKey[M]{}, execCtx)
 }
 
 func getTypedChatModelAgentExecCtx[M MessageType](ctx context.Context) *typedChatModelAgentExecCtx[M] {

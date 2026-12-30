@@ -136,3 +136,99 @@ func TestAgenticDirectGraphWithoutCallIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestToolActionExpiresWithBatch(t *testing.T) {
+	t.Run("Message", func(t *testing.T) {
+		checkToolActionScope(t, []Message{
+			toolCallMsg(toolCall("", "missing", "A")),
+			toolCallMsg(toolCall("", "other", "B")),
+			schema.AssistantMessage("done", nil),
+		})
+	})
+	t.Run("AgenticMessage", func(t *testing.T) {
+		checkToolActionScope(t, []AgenticMessage{
+			agenticToolCallMsg("missing", "", "A"),
+			agenticToolCallMsg("other", "", "B"),
+			{Role: schema.AgenticRoleTypeAssistant},
+		})
+	})
+}
+
+func checkToolActionScope[M MessageType](t *testing.T, responses []M) {
+	t.Helper()
+	ctx := context.Background()
+	agent, err := NewTypedChatModelAgent(ctx, &TypedChatModelAgentConfig[M]{
+		Name: "test", Model: &dynamicDirectModel[M]{responses: responses},
+		ToolsConfig: ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
+			Tools: []tool.BaseTool{&agenticEchoTool{name: "other"}},
+			// An unknown tool bypasses the event sender. The next batch
+			// reuses position one, but must not inherit this pending action.
+			UnknownToolsHandler: func(ctx context.Context, name, _ string) (string, error) {
+				return "fallback", SendToolGenAction(ctx, name, NewExitAction())
+			},
+		}},
+	})
+	require.NoError(t, err)
+	events := agent.Run(ctx, &TypedAgentInput[M]{})
+	var seen int
+	for e, ok := events.Next(); ok; e, ok = events.Next() {
+		require.NoError(t, e.Err)
+		if e.Output == nil || e.Output.MessageOutput == nil {
+			continue
+		}
+		msg, err := e.Output.MessageOutput.GetMessage()
+		require.NoError(t, err)
+		var name string
+		switch m := any(msg).(type) {
+		case Message:
+			name = m.ToolName
+		case AgenticMessage:
+			name, _ = extractToolIdentifiers(m)
+		}
+		if name == "other" {
+			require.Nil(t, e.Action)
+			seen++
+		}
+	}
+	require.Equal(t, 1, seen)
+}
+
+func TestNestedToolsNodeCannotSelectParentCall(t *testing.T) {
+	ctx := context.Background()
+	// The plain node's call and the outer call have the same name and
+	// position, but only the outer one belongs to the agent's tool batch.
+	child := &dynamicDirectTool{run: func(ctx context.Context, _ string) (string, error) {
+		if err := SetToolReturnDirectly(ctx); err == nil {
+			return "", fmt.Errorf("nested node selected the parent call")
+		}
+		return "inner", SendToolGenAction(ctx, "dynamic", NewExitAction())
+	}}
+	node, err := compose.NewToolNode(ctx, &compose.ToolsNodeConfig{Tools: []tool.BaseTool{child}})
+	require.NoError(t, err)
+	parent := &dynamicDirectTool{run: func(ctx context.Context, _ string) (string, error) {
+		got, err := node.Invoke(ctx, toolCallMsg(toolCall("", "dynamic", "child")))
+		if err != nil {
+			return "", err
+		}
+		return got[0].Content, nil
+	}}
+	model := &dynamicDirectModel[Message]{responses: []Message{
+		toolCallMsg(toolCall("", "dynamic", "parent")), schema.AssistantMessage("done", nil),
+	}}
+	agent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name: "test", Model: model,
+		ToolsConfig: ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: []tool.BaseTool{parent}}},
+	})
+	require.NoError(t, err)
+	events, _ := drainEvents(agent.Run(ctx, &AgentInput{}))
+	var results []string
+	for _, ev := range events {
+		require.NoError(t, ev.Err)
+		if ev.Output != nil && ev.Output.MessageOutput != nil && ev.Output.MessageOutput.Role == schema.Tool {
+			require.Nil(t, ev.Action)
+			results = append(results, ev.Output.MessageOutput.Message.Content)
+		}
+	}
+	require.Equal(t, []string{"inner"}, results)
+	require.Equal(t, 2, model.calls)
+}
