@@ -20,10 +20,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/bytedance/sonic"
-
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/internal/generic"
+	"github.com/cloudwego/eino/internal/toolarg"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -80,6 +79,7 @@ func newOptionableStreamTool[T, D any](desc *schema.ToolInfo, s OptionableStream
 }
 
 type streamableTool[T, D any] struct {
+	toolarg.Input[T]
 	info *schema.ToolInfo
 
 	um UnmarshalArguments
@@ -114,7 +114,7 @@ func (s *streamableTool[T, D]) StreamableRun(ctx context.Context, argumentsInJSO
 
 		inst = generic.NewInstance[T]()
 
-		err = sonic.UnmarshalString(argumentsInJSON, &inst)
+		err = unmarshalJSONArguments(s.info, argumentsInJSON, &inst, opts)
 		if err != nil {
 			return nil, fmt.Errorf("[LocalStreamFunc] failed to unmarshal arguments in json, toolName=%s, err=%w", s.getToolName(), err)
 		}
@@ -207,6 +207,7 @@ func newOptionableEnhancedStreamTool[T any](desc *schema.ToolInfo, s OptionableE
 }
 
 type enhancedStreamableTool[T any] struct {
+	toolarg.Input[T]
 	info *schema.ToolInfo
 
 	um UnmarshalArguments
@@ -237,7 +238,7 @@ func (s *enhancedStreamableTool[T]) StreamableRun(ctx context.Context, toolArgum
 	} else {
 		inst = generic.NewInstance[T]()
 
-		err = sonic.UnmarshalString(toolArgument.Text, &inst)
+		err = unmarshalJSONArguments(s.info, toolArgument.Text, &inst, opts)
 		if err != nil {
 			return nil, fmt.Errorf("[EnhancedLocalStreamFunc] failed to unmarshal arguments in json, toolName=%s, err=%w", s.getToolName(), err)
 		}

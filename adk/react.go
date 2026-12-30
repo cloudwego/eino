@@ -26,6 +26,7 @@ import (
 	"github.com/cloudwego/eino/adk/internal"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/compose"
+	"github.com/cloudwego/eino/internal/toolarg"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -358,6 +359,85 @@ func genToolInfos(ctx context.Context, config *compose.ToolsNodeConfig) ([]*sche
 	return toolInfos, nil
 }
 
+// Give each run its own model-facing tool list. Model middleware can edit
+// these definitions independently of the tools registered for dispatch.
+func modelToolInfos(infos []*schema.ToolInfo) []*schema.ToolInfo {
+	visible := make([]*schema.ToolInfo, len(infos))
+	for i, info := range infos {
+		if info != nil {
+			copied := *info
+			copied.ParamsOneOf = info.ParamsOneOf.Copy()
+			visible[i] = &copied
+		}
+	}
+	return visible
+}
+
+// The ToolsNode resolves the actual tool and aliases for this invocation.
+// Only write defaults to history, leaving the original response and the
+// arguments supplied to handlers and custom decoders untouched.
+func recordToolDefaults[M MessageType](ctx context.Context, names map[string]bool) error {
+	return compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
+		st.recordToolDefaults(names)
+		// Flow agents rebuild history from their own copies of the raw events.
+		if msg, ok := any(st.Messages[len(st.Messages)-1]).(Message); ok {
+			if session := getSession(ctx); session != nil {
+				session.recordToolDefaults(GetMessageID(msg), names)
+			}
+		}
+		return nil
+	})
+}
+
+func withToolDefaults(msg Message, names map[string]bool) Message {
+	out := msg
+	for i, call := range msg.ToolCalls {
+		if !toolarg.Missing(call.Type, call.Function.Arguments) || !names[call.Function.Name] {
+			continue
+		}
+		if out == msg {
+			out = copyMessage(msg)
+			out.ToolCalls = cloneSlice(msg.ToolCalls)
+		}
+		out.ToolCalls[i].Function.Arguments = "{}"
+	}
+	return out
+}
+
+func (s *typedState[M]) recordToolDefaults(names map[string]bool) {
+	last := len(s.Messages) - 1
+	original := s.Messages[last]
+	history := original
+	switch msg := any(original).(type) {
+	case *schema.Message:
+		history = any(withToolDefaults(msg, names)).(M)
+	case *schema.AgenticMessage:
+		out := msg
+		for i, block := range msg.ContentBlocks {
+			if block == nil || block.Type != schema.ContentBlockTypeFunctionToolCall || block.FunctionToolCall == nil {
+				continue
+			}
+			call := block.FunctionToolCall
+			if call.Arguments != "" || !names[call.Name] {
+				continue
+			}
+			if out == msg {
+				out = copyMessage(msg)
+				out.ContentBlocks = cloneSlice(msg.ContentBlocks)
+			}
+			blockCopy, callCopy := *block, *call
+			callCopy.Arguments = "{}"
+			blockCopy.FunctionToolCall = &callCopy
+			out.ContentBlocks[i] = &blockCopy
+		}
+		history = any(out).(M)
+	}
+	if history != original {
+		s.Messages = cloneSlice(s.Messages)
+		s.Messages[last] = history
+	}
+}
+
 type reactGraph = *compose.Graph[*reactInput, Message]
 
 func getReturnDirectlyToolCallID(ctx context.Context) (string, bool) {
@@ -417,7 +497,8 @@ func newReact(ctx context.Context, config *reactConfig) (reactGraph, error) {
 
 	toolsConfig := config.toolsConfig
 
-	toolsNode, err := compose.NewToolNode(ctx, toolsConfig)
+	toolCtx := toolarg.WithRecorder(ctx, recordToolDefaults[Message])
+	toolsNode, err := compose.NewToolNode(toolCtx, toolsConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -667,7 +748,8 @@ func newAgenticReact(ctx context.Context, config *agenticReactConfig) (agenticRe
 		wrappedModel = buildModelWrappers(config.model, config.modelWrapperConf)
 	}
 
-	toolsNode, err := compose.NewAgenticToolsNode(ctx, config.toolsConfig)
+	toolCtx := toolarg.WithRecorder(ctx, recordToolDefaults[AgenticMessage])
+	toolsNode, err := compose.NewAgenticToolsNode(toolCtx, config.toolsConfig)
 	if err != nil {
 		return nil, err
 	}

@@ -18,6 +18,10 @@ package utils
 
 import (
 	"github.com/bytedance/sonic"
+
+	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/internal/toolarg"
+	"github.com/cloudwego/eino/schema"
 )
 
 func marshalString(resp any) (string, error) {
@@ -25,4 +29,14 @@ func marshalString(resp any) (string, error) {
 		return rs, nil
 	}
 	return sonic.MarshalString(resp)
+}
+
+// Optionable tools may forward their options to a different tool. Only the
+// registered target of the current call can use this default.
+func unmarshalJSONArguments[T any](info *schema.ToolInfo, arguments string, target *T, opts []tool.Option) error {
+	if arguments == "" && info != nil && toolarg.AcceptsDefault(toolarg.Input[T]{}) &&
+		tool.GetImplSpecificOptions[toolarg.Defaults](nil, opts...).Target == info {
+		arguments = "{}"
+	}
+	return sonic.UnmarshalString(arguments, target)
 }

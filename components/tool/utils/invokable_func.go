@@ -21,11 +21,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/eino-contrib/jsonschema"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/internal/generic"
+	"github.com/cloudwego/eino/internal/toolarg"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -158,6 +158,7 @@ func newOptionableTool[T, D any](desc *schema.ToolInfo, i OptionableInvokeFunc[T
 }
 
 type invokableTool[T, D any] struct {
+	toolarg.Input[T]
 	info *schema.ToolInfo
 
 	um UnmarshalArguments
@@ -188,7 +189,7 @@ func (i *invokableTool[T, D]) InvokableRun(ctx context.Context, arguments string
 	} else {
 		inst = generic.NewInstance[T]()
 
-		err = sonic.UnmarshalString(arguments, &inst)
+		err = unmarshalJSONArguments(i.info, arguments, &inst, opts)
 		if err != nil {
 			return "", fmt.Errorf("[LocalFunc] failed to unmarshal arguments in json, toolName=%s, err=%w", i.getToolName(), err)
 		}
@@ -262,6 +263,7 @@ func newOptionableEnhancedTool[T any](desc *schema.ToolInfo, i OptionableEnhance
 }
 
 type enhancedInvokableTool[T any] struct {
+	toolarg.Input[T]
 	info *schema.ToolInfo
 
 	um UnmarshalArguments
@@ -291,7 +293,7 @@ func (e *enhancedInvokableTool[T]) InvokableRun(ctx context.Context, toolArgumen
 	} else {
 		inst = generic.NewInstance[T]()
 
-		err = sonic.UnmarshalString(toolArgument.Text, &inst)
+		err = unmarshalJSONArguments(e.info, toolArgument.Text, &inst, opts)
 		if err != nil {
 			return nil, fmt.Errorf("[EnhancedLocalFunc] failed to unmarshal arguments in json, toolName=%s, err=%w", e.getToolName(), err)
 		}

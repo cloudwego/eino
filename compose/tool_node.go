@@ -34,6 +34,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/internal/core"
 	"github.com/cloudwego/eino/internal/safe"
+	"github.com/cloudwego/eino/internal/toolarg"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -79,6 +80,7 @@ func WithToolAliases(toolAliases map[string]ToolAliasConfig) ToolsNodeOption {
 // Input: An AssistantMessage containing ToolCalls
 // Output: An array of ToolMessage where the order of elements corresponds to the order of ToolCalls in the input
 type ToolsNode struct {
+	recordToolDefaults                toolarg.Recorder
 	tuple                             *toolsTuple
 	tools                             []tool.BaseTool
 	unknownToolHandler                func(ctx context.Context, name, input string) (string, error)
@@ -238,6 +240,12 @@ type ToolsNodeConfig struct {
 //	}
 //	toolsNode, err := NewToolNode(ctx, conf)
 func NewToolNode(ctx context.Context, conf *ToolsNodeConfig) (*ToolsNode, error) {
+	record := toolarg.GetRecorder(ctx)
+	if record != nil {
+		// Tools built independently by a tool's Info method must not inherit this node's recorder.
+		ctx = toolarg.WithRecorder(ctx, nil)
+	}
+
 	var middlewares []InvokableToolMiddleware
 	var streamMiddlewares []StreamableToolMiddleware
 	var enhancedInvokableMiddlewares []EnhancedInvokableToolMiddleware
@@ -272,6 +280,7 @@ func NewToolNode(ctx context.Context, conf *ToolsNodeConfig) (*ToolsNode, error)
 	}
 
 	return &ToolsNode{
+		recordToolDefaults:                record,
 		tuple:                             tuple,
 		tools:                             conf.Tools,
 		unknownToolHandler:                conf.UnknownToolsHandler,
@@ -419,6 +428,11 @@ func (t *toolStreamCheckpointTracker) interrupt(ctx context.Context) error {
 	}
 }
 
+type registeredTool struct {
+	info           *schema.ToolInfo
+	acceptsDefault bool
+}
+
 type toolsTuple struct {
 	indexes                     map[string]int
 	meta                        []*executorMeta
@@ -431,8 +445,7 @@ type toolsTuple struct {
 	argsAliasMap map[string]map[string]string
 	// canonicalNames stores the canonical name for each tool index
 	canonicalNames []string
-	// toolInfos stores the ToolInfo for each tool index, used for alias validation
-	toolInfos []*schema.ToolInfo
+	registrations  []registeredTool
 }
 
 // remapArgs replaces alias keys in the JSON arguments string with canonical keys.
@@ -544,7 +557,7 @@ func (t *toolsTuple) applyArgsAliases(toolName string, toolIdx int, argumentsAli
 	}
 
 	schemaKeys := make(map[string]bool)
-	if info := t.toolInfos[toolIdx]; info != nil && info.ParamsOneOf != nil {
+	if info := t.registrations[toolIdx].info; info != nil && info.ParamsOneOf != nil {
 		js, err := info.ParamsOneOf.ToJSONSchema()
 		if err != nil {
 			return fmt.Errorf("tool '%s': failed to parse JSON schema for alias validation: %w", toolName, err)
@@ -601,7 +614,7 @@ func convTools(ctx context.Context, params convToolsParams) (*toolsTuple, error)
 		enhancedInvokableEndpoints:  make([]EnhancedInvokableToolEndpoint, len(params.tools)),
 		enhancedStreamableEndpoints: make([]EnhancedStreamableToolEndpoint, len(params.tools)),
 		canonicalNames:              make([]string, len(params.tools)),
-		toolInfos:                   make([]*schema.ToolInfo, len(params.tools)),
+		registrations:               make([]registeredTool, len(params.tools)),
 	}
 	for idx, bt := range params.tools {
 		tl, err := bt.Info(ctx)
@@ -667,7 +680,7 @@ func convTools(ctx context.Context, params convToolsParams) (*toolsTuple, error)
 		ret.enhancedInvokableEndpoints[idx] = enhancedInvokable
 		ret.enhancedStreamableEndpoints[idx] = enhancedStreamable
 		ret.canonicalNames[idx] = toolName
-		ret.toolInfos[idx] = tl
+		ret.registrations[idx] = registeredTool{info: tl, acceptsDefault: toolarg.AcceptsDefault(bt)}
 	}
 
 	if len(params.aliasConfigs) > 0 {
@@ -870,6 +883,7 @@ type toolCallTask struct {
 	arg                        string
 	callID                     string
 	useEnhanced                bool
+	defaultTarget              *schema.ToolInfo
 
 	// out
 	executed        bool
@@ -893,6 +907,7 @@ func (tn *ToolsNode) genToolCallTasks(ctx context.Context, tuple *toolsTuple,
 	}
 
 	toolCallTasks := make([]toolCallTask, n)
+	var defaults map[string]bool
 
 	for i := 0; i < n; i++ {
 		toolCall := input.ToolCalls[i]
@@ -956,6 +971,18 @@ func (tn *ToolsNode) genToolCallTasks(ctx context.Context, tuple *toolsTuple,
 				args = remappedArgs
 			}
 
+			registered := tuple.registrations[index]
+			if tn.recordToolDefaults != nil && toolarg.Missing(toolCall.Type, toolCall.Function.Arguments) &&
+				registered.acceptsDefault && toolarg.HasNoParameters(registered.info) {
+				if defaults == nil {
+					defaults = make(map[string]bool)
+				}
+				defaults[toolCall.Function.Name] = true
+				if tn.toolArgumentsHandler == nil {
+					toolCallTasks[i].defaultTarget = registered.info
+				}
+			}
+
 			if tn.toolArgumentsHandler != nil {
 				arg, err := tn.toolArgumentsHandler(ctx, canonicalToolName, args)
 				if err != nil {
@@ -968,6 +995,11 @@ func (tn *ToolsNode) genToolCallTasks(ctx context.Context, tuple *toolsTuple,
 		}
 	}
 
+	if len(defaults) > 0 {
+		if err := tn.recordToolDefaults(ctx, defaults); err != nil {
+			return nil, err
+		}
+	}
 	return toolCallTasks, nil
 }
 
@@ -995,6 +1027,16 @@ func newUnknownToolTask(name, arg, callID string, unknownToolHandler func(ctx co
 	}
 }
 
+// A batch may contain function and non-function calls with the same name.
+// Scope the JSON default to this call and leave the shared options untouched.
+func (t *toolCallTask) callOptions(opts []tool.Option) []tool.Option {
+	target := t.defaultTarget
+	if target == nil {
+		return opts
+	}
+	return append(opts[:len(opts):len(opts)], tool.WrapImplSpecificOptFn(func(d *toolarg.Defaults) { d.Target = target }))
+}
+
 func runToolCallTaskByInvoke(ctx context.Context, task *toolCallTask, opts ...tool.Option) {
 	if task.executed {
 		return
@@ -1007,6 +1049,7 @@ func runToolCallTaskByInvoke(ctx context.Context, task *toolCallTask, opts ...to
 
 	ctx = setToolCallInfo(ctx, &toolCallInfo{toolCallID: task.callID})
 	ctx = appendToolAddressSegment(ctx, task.name, task.callID)
+	opts = task.callOptions(opts)
 
 	if task.useEnhanced {
 		enhancedOutput, err := task.enhancedInvokableEndpoint(ctx, &ToolInput{
@@ -1046,6 +1089,7 @@ func runToolCallTaskByStream(ctx context.Context, task *toolCallTask, opts ...to
 
 	ctx = setToolCallInfo(ctx, &toolCallInfo{toolCallID: task.callID})
 	ctx = appendToolAddressSegment(ctx, task.name, task.callID)
+	opts = task.callOptions(opts)
 
 	if task.useEnhanced {
 		enhancedOutput, err := task.enhancedStreamableEndpoint(ctx, &ToolInput{

@@ -314,7 +314,7 @@ func (a *flowAgent) genAgentInput(ctx context.Context, runCtx *runContext, skipT
 
 		historyEntries = append(historyEntries, &HistoryEntry{
 			AgentName: event.AgentName,
-			Message:   msg,
+			Message:   runCtx.Session.historyMessage(msg),
 		})
 	}
 
