@@ -437,3 +437,72 @@ func TestDirectToolCallMixedIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestToolNameMatchesSiblingCallID(t *testing.T) {
+	for _, first := range []string{"anonymous", "named"} {
+		t.Run(first+" finishes first", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			queued, release := make(chan struct{}), make(chan struct{})
+			d := &dynamicDirectTool{run: func(ctx context.Context, arg string) (string, error) {
+				// Queue the named call's action before either result is emitted.
+				if arg == "named" {
+					err := SendToolGenAction(ctx, "dynamic", &AgentAction{CustomizedAction: arg})
+					close(queued)
+					if err != nil {
+						return "", err
+					}
+				}
+				select {
+				case <-queued:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+				if arg != first {
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
+				return arg, nil
+			}}
+			mdl := &dynamicDirectModel[Message]{responses: []Message{
+				schema.AssistantMessage("", []schema.ToolCall{
+					{Function: schema.FunctionCall{Name: "dynamic", Arguments: "anonymous"}},
+					{ID: "dynamic", Function: schema.FunctionCall{Name: "dynamic", Arguments: "named"}},
+				}),
+				schema.AssistantMessage("done", nil),
+			}}
+			agent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+				Name: "test", Model: mdl, ToolsConfig: ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: []tool.BaseTool{d}}},
+			})
+			require.NoError(t, err)
+			it := agent.Run(ctx, &AgentInput{})
+			results := map[string]string{}
+			for {
+				e, ok := it.Next()
+				if !ok {
+					break
+				}
+				require.NoError(t, e.Err)
+				if e.Output == nil || e.Output.MessageOutput == nil || e.Output.MessageOutput.Role != schema.Tool {
+					continue
+				}
+				msg := e.Output.MessageOutput.Message
+				if len(results) == 0 {
+					require.Equal(t, first, msg.Content)
+					close(release)
+				}
+				results[msg.Content] = msg.ToolCallID
+				if msg.Content == "named" {
+					require.NotNil(t, e.Action)
+					require.Equal(t, "named", e.Action.CustomizedAction)
+				} else {
+					require.Nil(t, e.Action)
+				}
+			}
+			require.Equal(t, map[string]string{"anonymous": "", "named": "dynamic"}, results)
+		})
+	}
+}

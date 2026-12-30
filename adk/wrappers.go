@@ -537,11 +537,11 @@ func typedPopToolGenAction[M MessageType](ctx context.Context, toolName string) 
 		}
 
 		if position > 0 {
-			if a, ok := st.CallsByPosition.Actions[position]; ok {
-				delete(st.CallsByPosition.Actions, position)
-				action = a
-				return nil
-			}
+			// A tool name may also be a sibling's model-provided call ID.
+			// A known position is authoritative even when no action was set.
+			action = st.CallsByPosition.Actions[position]
+			delete(st.CallsByPosition.Actions, position)
+			return nil
 		}
 		if a := st.popToolGenAction(toolName); a != nil {
 			action = a
