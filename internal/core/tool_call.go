@@ -18,33 +18,29 @@ package core
 
 import "context"
 
-type toolCallPositionKey struct{}
+// AgentToolsNodeKey identifies the ToolsNodeConfig being built for an agent.
+// The config pointer is only compared during construction, never stored in a checkpoint.
+type AgentToolsNodeKey struct{}
 
-type toolCallPosition struct {
-	index  int
-	nested bool
+type toolCallKey struct{}
+
+type toolCall struct {
+	id            string
+	agentPosition int
 }
 
-// WithAgentToolScope starts a new scope even when an agent runs inside a tool.
-func WithAgentToolScope(ctx context.Context) context.Context {
-	return context.WithValue(ctx, toolCallPositionKey{}, toolCallPosition{})
+// WithToolCall preserves the model ID. A positive position identifies a call
+// made by an agent's own ToolsNode, in input order regardless of scheduling.
+func WithToolCall(ctx context.Context, id string, agentPosition int) context.Context {
+	return context.WithValue(ctx, toolCallKey{}, &toolCall{id: id, agentPosition: agentPosition})
 }
 
-// WithToolCallPosition records input order for this agent's immediate ToolsNode.
-// A plain ToolsNode invoked by a tool has no corresponding agent event of its own.
-func WithToolCallPosition(ctx context.Context, position int) context.Context {
-	parent, ok := ctx.Value(toolCallPositionKey{}).(toolCallPosition)
-	if !ok || parent.nested {
-		return ctx
+// ToolCall reports the current ToolsNode call. Independent nodes have no
+// corresponding agent event, even when called by a hook or another tool.
+func ToolCall(ctx context.Context) (id string, agentPosition int, ok bool) {
+	call, ok := ctx.Value(toolCallKey{}).(*toolCall)
+	if !ok {
+		return "", 0, false
 	}
-	return context.WithValue(ctx, toolCallPositionKey{}, toolCallPosition{
-		index: position, nested: parent.index != 0,
-	})
-}
-
-// ToolCallPosition returns the one-based position and whether the call is
-// inside another tool in the same agent.
-func ToolCallPosition(ctx context.Context) (int, bool) {
-	p, _ := ctx.Value(toolCallPositionKey{}).(toolCallPosition)
-	return p.index, p.nested
+	return call.id, call.agentPosition, true
 }

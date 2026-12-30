@@ -115,6 +115,13 @@ func TestLegacyToolActionWithMissingID(t *testing.T) {
 	require.Nil(t, s.popLegacyToolAction("lookup", 2))
 	require.Same(t, action, s.popToolGenAction("lookup"))
 
+	// An old checkpoint has already emitted the named sibling's event.
+	// Its ID no longer owns the pending action keyed by the tool name.
+	s = state("lookup", "")
+	s.setToolMsgID("lookup", "lookup", "completed")
+	require.Same(t, action, s.popLegacyToolAction("lookup", 2))
+	require.Empty(t, s.ToolGenActions)
+
 	s = state("", "")
 	require.Nil(t, s.popLegacyToolAction("lookup", 1))
 	require.Empty(t, s.ToolGenActions)

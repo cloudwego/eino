@@ -138,20 +138,24 @@ func TestAgenticDirectGraphWithoutCallIDs(t *testing.T) {
 }
 
 func TestToolActionExpiresWithBatch(t *testing.T) {
-	t.Run("Message", func(t *testing.T) {
-		checkToolActionScope(t, []Message{
-			toolCallMsg(toolCall("", "missing", "A")),
-			toolCallMsg(toolCall("", "other", "B")),
-			schema.AssistantMessage("done", nil),
+	for _, tt := range []struct{ first, second string }{
+		{"", ""},      // same position
+		{"other", ""}, // previous ID is the next tool's name
+		{"reused", "reused"},
+	} {
+		t.Run(fmt.Sprintf("ids=%q,%q", tt.first, tt.second), func(t *testing.T) {
+			checkToolActionScope(t, []Message{
+				toolCallMsg(toolCall(tt.first, "missing", "A")),
+				toolCallMsg(toolCall(tt.second, "other", "B")),
+				schema.AssistantMessage("done", nil),
+			})
+			checkToolActionScope(t, []AgenticMessage{
+				agenticToolCallMsg("missing", tt.first, "A"),
+				agenticToolCallMsg("other", tt.second, "B"),
+				{Role: schema.AgenticRoleTypeAssistant},
+			})
 		})
-	})
-	t.Run("AgenticMessage", func(t *testing.T) {
-		checkToolActionScope(t, []AgenticMessage{
-			agenticToolCallMsg("missing", "", "A"),
-			agenticToolCallMsg("other", "", "B"),
-			{Role: schema.AgenticRoleTypeAssistant},
-		})
-	})
+	}
 }
 
 func checkToolActionScope[M MessageType](t *testing.T, responses []M) {
@@ -161,8 +165,7 @@ func checkToolActionScope[M MessageType](t *testing.T, responses []M) {
 		Name: "test", Model: &dynamicDirectModel[M]{responses: responses},
 		ToolsConfig: ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
 			Tools: []tool.BaseTool{&agenticEchoTool{name: "other"}},
-			// An unknown tool bypasses the event sender. The next batch
-			// reuses position one, but must not inherit this pending action.
+			// Unknown tools bypass the event sender, leaving the action unclaimed.
 			UnknownToolsHandler: func(ctx context.Context, name, _ string) (string, error) {
 				return "fallback", SendToolGenAction(ctx, name, NewExitAction())
 			},
@@ -231,4 +234,43 @@ func TestNestedToolsNodeCannotSelectParentCall(t *testing.T) {
 	}
 	require.Equal(t, []string{"inner"}, results)
 	require.Equal(t, 2, model.calls)
+}
+
+func TestDetachedToolNodeIsNotAnAgentTool(t *testing.T) {
+	ctx := context.Background()
+	detached := &dynamicDirectTool{run: func(ctx context.Context, _ string) (string, error) {
+		if SetToolReturnDirectly(ctx) == nil {
+			return "", fmt.Errorf("hook selected a tool outside the agent batch")
+		}
+		return "inner", SendToolGenAction(ctx, "dynamic", NewExitAction())
+	}}
+	node, err := compose.NewToolNode(ctx, &compose.ToolsNodeConfig{Tools: []tool.BaseTool{detached}})
+	require.NoError(t, err)
+	// Outside an agent there is still no state in which to record actions.
+	_, err = node.Invoke(ctx, toolCallMsg(toolCall("", "dynamic", "standalone")))
+	require.Error(t, err)
+	model := &dynamicDirectModel[Message]{responses: []Message{
+		toolCallMsg(toolCall("", "other", "A")),
+		toolCallMsg(toolCall("", "other", "B")),
+		schema.AssistantMessage("done", nil),
+	}}
+	agent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name: "test", Model: model,
+		ToolsConfig: ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
+			Tools: []tool.BaseTool{&agenticEchoTool{name: "other"}},
+		}},
+	})
+	require.NoError(t, err)
+	calls := 0
+	events := agent.Run(ctx, &AgentInput{}, WithAfterToolCallsHook(func(ctx context.Context) error {
+		calls++
+		_, err := node.Invoke(ctx, toolCallMsg(toolCall("", "dynamic", "hook")))
+		return err
+	}))
+	for ev, ok := events.Next(); ok; ev, ok = events.Next() {
+		require.NoError(t, ev.Err)
+		require.Nil(t, ev.Action)
+	}
+	require.Equal(t, 2, calls)
+	require.Equal(t, 3, model.calls)
 }
