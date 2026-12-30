@@ -330,6 +330,13 @@ Content for ` + name,
 }
 
 func TestParseFrontmatter(t *testing.T) {
+	t.Run("UTF-8 BOM before opening delimiter", func(t *testing.T) {
+		fm, content, err := parseFrontmatter("\uFEFF---\nname: test\n---\nUse this skill.")
+		assert.NoError(t, err)
+		assert.Equal(t, "name: test", fm)
+		assert.Equal(t, "Use this skill.", content)
+	})
+
 	t.Run("valid frontmatter", func(t *testing.T) {
 		data := `---
 name: test
