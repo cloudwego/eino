@@ -30,7 +30,8 @@ type graphCompileOptions struct {
 	interruptBeforeNodes []string
 	interruptAfterNodes  []string
 
-	eagerDisabled bool
+	eagerDisabled   bool
+	localInterrupts bool
 
 	mergeConfigs map[string]FanInMergeConfig
 }
@@ -88,6 +89,24 @@ func WithEagerExecution() GraphCompileOption {
 func WithEagerExecutionDisabled() GraphCompileOption {
 	return func(o *graphCompileOptions) {
 		o.eagerDisabled = true
+	}
+}
+
+// WithLocalInterrupts lets independent paths in a Workflow or an AllPredecessor
+// Graph keep running when a node interrupts. Invoke saves a single checkpoint
+// (if configured) and returns the reached interrupts once no work can proceed.
+// Breakpoints and WithGraphInterrupt still stop further scheduling. This
+// includes breakpoints reported by a subgraph, even if it also has local waits.
+//
+// Each graph opts in separately. Stream, Collect and Transform are unsupported
+// at graph level. Invoke can still call streaming components.
+//
+// On a targeted resume, waiting nodes may run again and must re-interrupt if
+// they were not selected. Use the latest interrupt IDs and save any required
+// input with StatefulInterrupt.
+func WithLocalInterrupts() GraphCompileOption {
+	return func(o *graphCompileOptions) {
+		o.localInterrupts = true
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync"
 
 	"github.com/cloudwego/eino/internal/core"
 	"github.com/cloudwego/eino/internal/serialization"
@@ -120,6 +121,7 @@ type checkpoint struct {
 
 type stateModifierKey struct{}
 type checkPointKey struct{} // *checkpoint
+type checkPointSerializerKey struct{}
 
 func withSubGraphCheckpointPublisher(opts []any) (
 	[]any,
@@ -167,9 +169,42 @@ func getCheckPointFromStore(ctx context.Context, id string, cpr *checkPointer) (
 	return cp, nil
 }
 
-func setCheckPointToCtx(ctx context.Context, cp *checkpoint) context.Context {
+func setCheckPointToCtx(ctx context.Context, cp *checkpoint, serializer Serializer) context.Context {
 	ctx = core.PopulateInterruptState(ctx, cp.InterruptID2Addr, cp.InterruptID2State)
+	// forwardCheckPoint replaces the current checkpoint at each level, but the
+	// graph that read the whole tree owns its serialization format.
+	ctx = context.WithValue(ctx, checkPointSerializerKey{}, serializer)
 	return context.WithValue(ctx, checkPointKey{}, cp)
+}
+
+// Sibling graphs can snapshot waits concurrently using the root serializer.
+// A custom serializer may reuse a buffer also held by a snapshot or the store.
+type checkpointSerializer struct {
+	mu         sync.Mutex
+	serializer Serializer
+}
+
+func (s *checkpointSerializer) Marshal(v any) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := s.serializer.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), data...), nil
+}
+
+func (s *checkpointSerializer) Unmarshal(data []byte, v any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.serializer.Unmarshal(data, v)
+}
+
+func (c *checkPointer) snapshotSerializer(ctx context.Context) Serializer {
+	if s, ok := ctx.Value(checkPointSerializerKey{}).(Serializer); ok {
+		return s
+	}
+	return c.serializer
 }
 
 func getCheckPointFromCtx(ctx context.Context) *checkpoint {
@@ -199,6 +234,8 @@ func newCheckPointer(
 ) *checkPointer {
 	if serializer == nil {
 		serializer = &serialization.InternalSerializer{}
+	} else {
+		serializer = &checkpointSerializer{serializer: serializer}
 	}
 	return &checkPointer{
 		sc:         newStreamConverter(inputPairs, outputPairs),

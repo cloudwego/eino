@@ -688,6 +688,9 @@ func (g *graph) compile(ctx context.Context, opt *graphCompileOptions) (*composa
 		runType = runTypeDAG
 		cb = dagChannelBuilder
 	}
+	if opt != nil && opt.localInterrupts && runType != runTypeDAG {
+		return nil, errors.New("WithLocalInterrupts requires a Workflow or a Graph with AllPredecessor")
+	}
 
 	// get eager type
 	eager := false
