@@ -31,6 +31,7 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
+	"github.com/cloudwego/eino/internal/core"
 	"github.com/cloudwego/eino/internal/generic"
 	"github.com/cloudwego/eino/schema"
 )
@@ -516,22 +517,30 @@ func EnsureMessageID[M MessageType](msg M) {
 	}
 }
 
+func currentToolCall(ctx context.Context) (id string, position int, independent bool) {
+	id, position, inNode := core.ToolCall(ctx)
+	independent = inNode && position == 0
+	if id != "" {
+		position = 0
+	}
+	return id, position, independent
+}
+
 func typedPopToolGenAction[M MessageType](ctx context.Context, toolName string) *AgentAction {
-	toolCallID := compose.GetToolCallID(ctx)
+	toolCallID, position, _ := currentToolCall(ctx)
 
 	var action *AgentAction
 	_ = compose.ProcessState(ctx, func(ctx context.Context, st *typedState[M]) error {
-		if len(toolCallID) > 0 {
-			if a := st.popToolGenAction(toolCallID); a != nil {
-				action = a
-				return nil
-			}
+		if position > 0 {
+			action = st.CallsByPosition.Actions[position]
+			delete(st.CallsByPosition.Actions, position)
+		} else if toolCallID != "" {
+			action = st.popToolGenAction(toolCallID)
 		}
-
-		if a := st.popToolGenAction(toolName); a != nil {
-			action = a
+		// A new action supersedes an old name-keyed action on resume.
+		if legacy := st.popLegacyToolAction(toolName, position); action == nil {
+			action = legacy
 		}
-
 		return nil
 	})
 
@@ -845,6 +854,26 @@ func typedToolEnhancedStreamEvent[M MessageType](callID, toolName, toolMsgID str
 	}
 }
 
+func sendToolResultEvent[M MessageType](ctx context.Context, toolCtx *ToolContext, msgID string, event *TypedAgentEvent[M]) {
+	_, position, _ := core.ToolCall(ctx)
+	_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
+		if toolCtx.CallID == "" && position > 0 {
+			if st.CallsByPosition.MessageIDs == nil {
+				st.CallsByPosition.MessageIDs = make(map[int]string)
+			}
+			st.CallsByPosition.MessageIDs[position] = msgID
+		} else {
+			st.setToolMsgID(toolCtx.Name, toolCtx.CallID, msgID)
+		}
+		if st.directToolCall().matches(toolCtx.CallID, position) {
+			st.setReturnDirectlyEvent(event)
+		} else {
+			getTypedChatModelAgentExecCtx[M](ctx).send(event)
+		}
+		return nil
+	})
+}
+
 func (w *typedEventSenderToolWrapper[M]) WrapInvokableToolCall(_ context.Context, endpoint InvokableToolCallEndpoint, tCtx *ToolContext) (InvokableToolCallEndpoint, error) {
 	return func(ctx context.Context, argumentsInJSON string, opts ...tool.Option) (string, error) {
 		result, err := endpoint(ctx, argumentsInJSON, opts...)
@@ -862,16 +891,7 @@ func (w *typedEventSenderToolWrapper[M]) WrapInvokableToolCall(_ context.Context
 			event.Action = prePopAction
 		}
 
-		execCtx := getTypedChatModelAgentExecCtx[M](ctx)
-		_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
-			st.setToolMsgID(toolName, callID, toolMsgID)
-			if st.getReturnDirectlyToolCallID() == callID {
-				st.setReturnDirectlyEvent(event)
-			} else {
-				execCtx.send(event)
-			}
-			return nil
-		})
+		sendToolResultEvent(ctx, tCtx, toolMsgID, event)
 
 		return result, nil
 	}, nil
@@ -894,16 +914,7 @@ func (w *typedEventSenderToolWrapper[M]) WrapStreamableToolCall(_ context.Contex
 		event := typedToolStreamEvent[M](callID, toolName, toolMsgID, streams[0])
 		event.Action = prePopAction
 
-		execCtx := getTypedChatModelAgentExecCtx[M](ctx)
-		_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
-			st.setToolMsgID(toolName, callID, toolMsgID)
-			if st.getReturnDirectlyToolCallID() == callID {
-				st.setReturnDirectlyEvent(event)
-			} else {
-				execCtx.send(event)
-			}
-			return nil
-		})
+		sendToolResultEvent(ctx, tCtx, toolMsgID, event)
 
 		return streams[1], nil
 	}, nil
@@ -929,16 +940,7 @@ func (w *typedEventSenderToolWrapper[M]) WrapEnhancedInvokableToolCall(_ context
 			event.Action = prePopAction
 		}
 
-		execCtx := getTypedChatModelAgentExecCtx[M](ctx)
-		_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
-			st.setToolMsgID(toolName, callID, toolMsgID)
-			if st.getReturnDirectlyToolCallID() == callID {
-				st.setReturnDirectlyEvent(event)
-			} else {
-				execCtx.send(event)
-			}
-			return nil
-		})
+		sendToolResultEvent(ctx, tCtx, toolMsgID, event)
 
 		return result, nil
 	}, nil
@@ -961,16 +963,7 @@ func (w *typedEventSenderToolWrapper[M]) WrapEnhancedStreamableToolCall(_ contex
 		event := typedToolEnhancedStreamEvent[M](callID, toolName, toolMsgID, streams[0])
 		event.Action = prePopAction
 
-		execCtx := getTypedChatModelAgentExecCtx[M](ctx)
-		_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
-			st.setToolMsgID(toolName, callID, toolMsgID)
-			if st.getReturnDirectlyToolCallID() == callID {
-				st.setReturnDirectlyEvent(event)
-			} else {
-				execCtx.send(event)
-			}
-			return nil
-		})
+		sendToolResultEvent(ctx, tCtx, toolMsgID, event)
 
 		return streams[1], nil
 	}, nil

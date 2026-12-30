@@ -35,6 +35,7 @@ import (
 	"github.com/cloudwego/eino/components/prompt"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
+	"github.com/cloudwego/eino/internal/core"
 	"github.com/cloudwego/eino/internal/safe"
 	"github.com/cloudwego/eino/schema"
 )
@@ -73,6 +74,11 @@ type chatModelAgentExecCtx = typedChatModelAgentExecCtx[*schema.Message]
 type typedChatModelAgentExecCtxKey[M MessageType] struct{}
 
 func withTypedChatModelAgentExecCtx[M MessageType](ctx context.Context, execCtx *typedChatModelAgentExecCtx[M]) context.Context {
+	// A child agent inherits the parent's call ID for observability, but
+	// its hooks do not run inside a call in the child's own tool batch.
+	if id, position, _ := core.ToolCall(ctx); position > 0 {
+		ctx = core.WithToolCall(ctx, id, 0)
+	}
 	return context.WithValue(ctx, typedChatModelAgentExecCtxKey[M]{}, execCtx)
 }
 

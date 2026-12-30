@@ -79,6 +79,7 @@ func WithToolAliases(toolAliases map[string]ToolAliasConfig) ToolsNodeOption {
 // Input: An AssistantMessage containing ToolCalls
 // Output: An array of ToolMessage where the order of elements corresponds to the order of ToolCalls in the input
 type ToolsNode struct {
+	agentTools                        bool
 	tuple                             *toolsTuple
 	tools                             []tool.BaseTool
 	unknownToolHandler                func(ctx context.Context, name, input string) (string, error)
@@ -272,6 +273,7 @@ func NewToolNode(ctx context.Context, conf *ToolsNodeConfig) (*ToolsNode, error)
 	}
 
 	return &ToolsNode{
+		agentTools:                        ctx != nil && ctx.Value(core.AgentToolsNodeKey{}) == conf,
 		tuple:                             tuple,
 		tools:                             conf.Tools,
 		unknownToolHandler:                conf.UnknownToolsHandler,
@@ -861,6 +863,7 @@ func streamEnhancedWithCallbacks(s func(ctx context.Context, toolArgument *schem
 
 type toolCallTask struct {
 	// in
+	agentPosition              int
 	endpoint                   InvokableToolEndpoint
 	streamEndpoint             StreamableToolEndpoint
 	enhancedInvokableEndpoint  EnhancedInvokableToolEndpoint
@@ -966,6 +969,9 @@ func (tn *ToolsNode) genToolCallTasks(ctx context.Context, tuple *toolsTuple,
 				toolCallTasks[i].arg = args
 			}
 		}
+		if tn.agentTools {
+			toolCallTasks[i].agentPosition = i + 1
+		}
 	}
 
 	return toolCallTasks, nil
@@ -1005,7 +1011,7 @@ func runToolCallTaskByInvoke(ctx context.Context, task *toolCallTask, opts ...to
 		Component: task.meta.component,
 	})
 
-	ctx = setToolCallInfo(ctx, &toolCallInfo{toolCallID: task.callID})
+	ctx = core.WithToolCall(ctx, task.callID, task.agentPosition)
 	ctx = appendToolAddressSegment(ctx, task.name, task.callID)
 
 	if task.useEnhanced {
@@ -1044,7 +1050,7 @@ func runToolCallTaskByStream(ctx context.Context, task *toolCallTask, opts ...to
 		Component: task.meta.component,
 	})
 
-	ctx = setToolCallInfo(ctx, &toolCallInfo{toolCallID: task.callID})
+	ctx = core.WithToolCall(ctx, task.callID, task.agentPosition)
 	ctx = appendToolAddressSegment(ctx, task.name, task.callID)
 
 	if task.useEnhanced {
@@ -1464,26 +1470,8 @@ func getToolsNodeOptions(opts ...ToolsNodeOption) *toolsNodeOptions {
 	return o
 }
 
-type toolCallInfoKey struct{}
-type toolCallInfo struct {
-	toolCallID string
-}
-
-func setToolCallInfo(ctx context.Context, toolCallInfo *toolCallInfo) context.Context {
-	return context.WithValue(ctx, toolCallInfoKey{}, toolCallInfo)
-}
-
 // GetToolCallID gets the current tool call id from the context.
 func GetToolCallID(ctx context.Context) string {
-	v := ctx.Value(toolCallInfoKey{})
-	if v == nil {
-		return ""
-	}
-
-	info, ok := v.(*toolCallInfo)
-	if !ok {
-		return ""
-	}
-
-	return info.toolCallID
+	id, _, _ := core.ToolCall(ctx)
+	return id
 }

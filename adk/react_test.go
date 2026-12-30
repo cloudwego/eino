@@ -70,6 +70,63 @@ func TestStateCompatConversions_V080(t *testing.T) {
 	})
 }
 
+func TestDirectToolCallCheckpoint(t *testing.T) {
+	type legacyState struct {
+		HasReturnDirectly        bool
+		ReturnDirectlyToolCallID string
+	}
+	decode := func(state any) *State {
+		t.Helper()
+		var buf bytes.Buffer
+		require.NoError(t, gob.NewEncoder(&buf).Encode(state))
+		var restored State
+		require.NoError(t, gob.NewDecoder(&buf).Decode(&restored))
+		return &restored
+	}
+	require.False(t, decode(legacyState{}).directToolCall().matches("", 1))
+	require.True(t, decode(legacyState{ReturnDirectlyToolCallID: "call"}).directToolCall().matches("call", 2))
+	require.True(t, decode(legacyState{HasReturnDirectly: true}).directToolCall().matches("", 1))
+	state := &State{}
+	state.setDirectToolCall("", 2)
+	restored := decode(state)
+	require.False(t, restored.directToolCall().matches("", 1))
+	require.True(t, restored.directToolCall().matches("", 2))
+}
+
+func TestLegacyToolActionWithMissingID(t *testing.T) {
+	action := &AgentAction{CustomizedAction: "resume"}
+	state := func(ids ...string) *State {
+		var calls []schema.ToolCall
+		for _, id := range ids {
+			calls = append(calls, schema.ToolCall{ID: id, Function: schema.FunctionCall{Name: "lookup"}})
+		}
+		return &State{
+			Messages:       []Message{schema.AssistantMessage("", calls)},
+			ToolGenActions: map[string]*AgentAction{"lookup": action},
+		}
+	}
+
+	s := state("named", "")
+	require.Nil(t, s.popLegacyToolAction("lookup", 0))
+	require.Same(t, action, s.popLegacyToolAction("lookup", 2))
+	require.Empty(t, s.ToolGenActions)
+
+	s = state("lookup", "")
+	require.Nil(t, s.popLegacyToolAction("lookup", 2))
+	require.Same(t, action, s.popToolGenAction("lookup"))
+
+	// An old checkpoint has already emitted the named sibling's event.
+	// Its ID no longer owns the pending action keyed by the tool name.
+	s = state("lookup", "")
+	s.setToolMsgID("lookup", "lookup", "completed")
+	require.Same(t, action, s.popLegacyToolAction("lookup", 2))
+	require.Empty(t, s.ToolGenActions)
+
+	s = state("", "")
+	require.Nil(t, s.popLegacyToolAction("lookup", 1))
+	require.Empty(t, s.ToolGenActions)
+}
+
 func TestStateGetToolGenActions(t *testing.T) {
 	st := &State{
 		ToolGenActions: map[string]*AgentAction{
