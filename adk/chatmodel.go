@@ -35,6 +35,7 @@ import (
 	"github.com/cloudwego/eino/components/prompt"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
+	"github.com/cloudwego/eino/internal/core"
 	"github.com/cloudwego/eino/internal/safe"
 	"github.com/cloudwego/eino/schema"
 )
@@ -43,6 +44,14 @@ var _ ResumableAgent = &TypedChatModelAgent[*schema.Message]{}
 var _ TypedResumableAgent[*schema.AgenticMessage] = &TypedChatModelAgent[*schema.AgenticMessage]{}
 
 type typedChatModelAgentExecCtx[M MessageType] struct {
+	// Tools in a single batch can send events concurrently. Serialize the first
+	// manual exit with sends so a later result cannot hide it from the runner.
+	eventMu           sync.Mutex
+	exited            bool
+	outputCommitted   bool
+	retryWake         chan struct{}
+	afterAgentStarted bool
+
 	runtimeReturnDirectly map[string]bool
 	generator             *AsyncGenerator[*TypedAgentEvent[M]]
 	cancelCtx             *cancelContext
@@ -59,28 +68,84 @@ type typedChatModelAgentExecCtx[M MessageType] struct {
 }
 
 func (e *typedChatModelAgentExecCtx[M]) send(event *TypedAgentEvent[M]) {
+	e.emit(event, false)
+}
+
+func closeEventStream[M MessageType](event *TypedAgentEvent[M]) {
+	if event != nil && event.Output != nil && event.Output.MessageOutput != nil {
+		if stream := event.Output.MessageOutput.MessageStream; stream != nil {
+			stream.Close()
+		}
+	}
+}
+
+func (e *typedChatModelAgentExecCtx[M]) emit(event *TypedAgentEvent[M], exit bool) {
 	if e == nil || e.generator == nil {
 		return
 	}
-	if e.cancelCtx != nil && e.cancelCtx.isImmediateCancelled() {
+
+	e.eventMu.Lock()
+	if e.exited || e.outputCommitted || (e.cancelCtx != nil && e.cancelCtx.isImmediateCancelled()) ||
+		!e.generator.trySend(event) {
+		e.eventMu.Unlock()
+		closeEventStream(event)
 		return
 	}
-	e.generator.trySend(event)
+	if exit {
+		e.exited = true
+		if e.retryWake != nil {
+			close(e.retryWake)
+		}
+	}
+	e.eventMu.Unlock()
+}
+
+func exitRequested[M MessageType](ctx context.Context) bool {
+	e := getTypedChatModelAgentExecCtx[M](ctx)
+	if e == nil {
+		return false
+	}
+	e.eventMu.Lock()
+	defer e.eventMu.Unlock()
+	return e.exited
+}
+
+// Serialize the final output (a session value or an interrupt) with an
+// asynchronous Exit. Once either wins, a later event cannot replace it.
+func (e *typedChatModelAgentExecCtx[M]) commitOutput() bool {
+	if e == nil {
+		return true
+	}
+	e.eventMu.Lock()
+	defer e.eventMu.Unlock()
+	if e.exited {
+		return false
+	}
+	e.outputCommitted = true
+	return true
+}
+
+// Check at dispatch, not just at the model branch: a callback can exit
+// between the two, and a resumed tool bypasses the model branch entirely.
+func toolDispatchOption[M MessageType](ctx context.Context) compose.Option {
+	return compose.WithToolsNodeOption(compose.WithToolOption(tool.WrapImplSpecificOptFn(func(o *core.ToolDispatch) {
+		o.Skip = exitRequested[M](ctx)
+	})))
 }
 
 type chatModelAgentExecCtx = typedChatModelAgentExecCtx[*schema.Message]
 
-type typedChatModelAgentExecCtxKey[M MessageType] struct{}
+// Both message types share a key so a nested agent always shadows its parent,
+// even when only the parent handles the requested message type.
+type chatModelAgentExecCtxKey struct{}
 
 func withTypedChatModelAgentExecCtx[M MessageType](ctx context.Context, execCtx *typedChatModelAgentExecCtx[M]) context.Context {
-	return context.WithValue(ctx, typedChatModelAgentExecCtxKey[M]{}, execCtx)
+	return context.WithValue(ctx, chatModelAgentExecCtxKey{}, execCtx)
 }
 
 func getTypedChatModelAgentExecCtx[M MessageType](ctx context.Context) *typedChatModelAgentExecCtx[M] {
-	if v := ctx.Value(typedChatModelAgentExecCtxKey[M]{}); v != nil {
-		return v.(*typedChatModelAgentExecCtx[M])
-	}
-	return nil
+	execCtx, _ := ctx.Value(chatModelAgentExecCtxKey{}).(*typedChatModelAgentExecCtx[M])
+	return execCtx
 }
 
 type chatModelAgentRunOptions struct {
@@ -287,7 +352,7 @@ type TypedChatModelAgentConfig[M MessageType] struct {
 	GenModelInput TypedGenModelInput[M]
 
 	// Exit defines the tool used to terminate the agent process.
-	// Optional. If nil, no Exit Action will be generated.
+	// Optional. If nil, the model cannot request an exit through this tool.
 	// You can use the provided 'ExitTool' implementation directly.
 	//
 	// NOT RECOMMENDED: Agent transfer with full context sharing between agents has not proven
@@ -297,6 +362,7 @@ type TypedChatModelAgentConfig[M MessageType] struct {
 
 	// OutputKey stores the agent's response in the session.
 	// Optional. When set, stores output via AddSessionValue(ctx, outputKey, msg.Content).
+	// A manual Exit via SendEvent leaves this key unchanged.
 	//
 	// NOT RECOMMENDED: Agent transfer with full context sharing between agents has not proven
 	// to be more effective empirically. Consider using ChatModelAgent with AgentTool
@@ -457,18 +523,42 @@ type TypedChatModelAgent[M MessageType] struct {
 
 type ChatModelAgent = TypedChatModelAgent[*schema.Message]
 
+// Runners start callbacks before Run or Resume. Resolve cancellation against
+// the parent once, before installing this run's own execution context.
+type typedAgentStart[M MessageType] struct {
+	iterator       *AsyncIterator[*TypedAgentEvent[M]]
+	execCtx        *typedChatModelAgentExecCtx[M]
+	cancelCtxOwned bool
+}
+
+func (a *TypedChatModelAgent[M]) agentStart(ctx context.Context, opts []AgentRunOption) *typedAgentStart[M] {
+	start := GetImplSpecificOptions[typedAgentStart[M]](nil, opts...)
+	if start.execCtx != nil {
+		return start
+	}
+
+	cancelCtx, owned := resolveRunCancelContext(ctx, getCommonOptions(nil, opts...))
+	iterator, generator := NewAsyncIteratorPair[*TypedAgentEvent[M]]()
+	start.iterator, start.cancelCtxOwned = iterator, owned
+	start.execCtx = &typedChatModelAgentExecCtx[M]{
+		generator:                generator,
+		cancelCtx:                cancelCtx,
+		failoverLastSuccessModel: a.model,
+	}
+	if a.modelRetryConfig != nil {
+		start.execCtx.retryWake = make(chan struct{})
+	}
+	return start
+}
+
 // typedRunParams holds the parameters for a typedRunFunc invocation.
 type typedRunParams[M MessageType] struct {
+	*typedChatModelAgentExecCtx[M]
 	input          *TypedAgentInput[M]
-	generator      *AsyncGenerator[*TypedAgentEvent[M]]
 	store          *bridgeStore
 	instruction    string
-	returnDirectly map[string]bool
-	cancelCtx      *cancelContext
 	cancelCtxOwned bool
 	composeOpts    []compose.Option
-
-	afterToolCallsHook func(ctx context.Context) error
 }
 
 type typedRunFunc[M MessageType] func(ctx context.Context, p *typedRunParams[M])
@@ -478,8 +568,7 @@ func isCheckpointAwareCancelScope(cc *cancelContext) bool {
 }
 
 func hasActiveChatModelAgentExecCtx(ctx context.Context) bool {
-	return getTypedChatModelAgentExecCtx[*schema.Message](ctx) != nil ||
-		getTypedChatModelAgentExecCtx[*schema.AgenticMessage](ctx) != nil
+	return ctx.Value(chatModelAgentExecCtxKey{}) != nil
 }
 
 func resolveRunCancelContext(ctx context.Context, o *options) (*cancelContext, bool) {
@@ -768,17 +857,28 @@ func extractTextContent[M MessageType](msg M) string {
 }
 
 func setOutputToSession[M MessageType](ctx context.Context, msg M, msgStream *schema.StreamReader[M], outputKey string) error {
-	if !isNilMessage(msg) {
-		AddSessionValue(ctx, outputKey, extractTextContent(msg))
+	// A manual exit supplies its own event. The graph output might be a tool
+	// request or a partial result, neither of which is the agent's answer.
+	if exitRequested[M](ctx) {
+		if msgStream != nil {
+			msgStream.Close()
+		}
 		return nil
 	}
-
-	concatenated, err := concatMessageStream(msgStream)
-	if err != nil {
-		return err
+	if isNilMessage(msg) {
+		var err error
+		msg, err = concatMessageStream(msgStream)
+		if err != nil {
+			return err
+		}
 	}
 
-	AddSessionValue(ctx, outputKey, extractTextContent(concatenated))
+	// Stream readers can themselves send events. Only decide which output
+	// won after consuming the stream, without holding eventMu while reading.
+	text := extractTextContent(msg)
+	if getTypedChatModelAgentExecCtx[M](ctx).commitOutput() {
+		AddSessionValue(ctx, outputKey, text)
+	}
 	return nil
 }
 
@@ -862,9 +962,19 @@ func (a *TypedChatModelAgent[M]) applyAfterAgent(ctx context.Context) (context.C
 		return nil
 	})
 
+	return a.runAfterAgent(ctx, &state)
+}
+
+func (a *TypedChatModelAgent[M]) runAfterAgent(ctx context.Context, state *TypedChatModelAgentState[M]) (context.Context, error) {
+	if e := getTypedChatModelAgentExecCtx[M](ctx); e != nil {
+		if e.afterAgentStarted {
+			return ctx, nil
+		}
+		e.afterAgentStarted = true
+	}
 	var err error
 	for i, handler := range a.handlers {
-		ctx, err = handler.AfterAgent(ctx, &state)
+		ctx, err = handler.AfterAgent(ctx, state)
 		if err != nil {
 			return ctx, fmt.Errorf("handler[%d] (%T) AfterAgent failed: %w", i, handler, err)
 		}
@@ -958,6 +1068,17 @@ func (a *TypedChatModelAgent[M]) handleRunFuncError(
 			}
 		}
 
+		// An OnError callback can exit after the node has requested a
+		// rerun. Finish with the interrupted graph's state instead of
+		// publishing a second terminal action. Explicit cancellation wins.
+		if !getTypedChatModelAgentExecCtx[M](ctx).commitOutput() && !cancelCtx.shouldCancel() {
+			state := interruptedAgentState[M](info)
+			if _, afterErr := a.runAfterAgent(ctx, state); afterErr != nil {
+				generator.Send(&TypedAgentEvent[M]{Err: afterErr})
+			}
+			return
+		}
+
 		data, existed, sErr := store.Get(ctx, bridgeCheckpointID)
 		if sErr != nil {
 			generator.Send(&TypedAgentEvent[M]{AgentName: a.name, Err: fmt.Errorf("failed to get interrupt info: %w", sErr)})
@@ -983,6 +1104,25 @@ func (a *TypedChatModelAgent[M]) handleRunFuncError(
 		cancelCtx.markDone()
 	}
 	generator.Send(&TypedAgentEvent[M]{Err: err})
+}
+
+func interruptedAgentState[M MessageType](info *compose.InterruptInfo) *TypedChatModelAgentState[M] {
+	// The no-tools chain owns its state. The tools chain delegates it
+	// to the ReAct graph directly below it.
+	st, _ := info.State.(*typedState[M])
+	if st == nil {
+		for _, child := range info.SubGraphs {
+			if st, _ = child.State.(*typedState[M]); st != nil {
+				break
+			}
+		}
+	}
+	if st == nil {
+		return &TypedChatModelAgentState[M]{}
+	}
+	return &TypedChatModelAgentState[M]{
+		Messages: st.Messages, ToolInfos: st.ToolInfos, DeferredToolInfos: st.DeferredToolInfos,
+	}
 }
 
 type typedNoToolsInput[M MessageType] struct {
@@ -1059,11 +1199,7 @@ func (a *TypedChatModelAgent[M]) buildNoToolsRunFunc(_ context.Context) (typedRu
 			return
 		}
 
-		ctx = withTypedChatModelAgentExecCtx(ctx, &typedChatModelAgentExecCtx[M]{
-			generator:                p.generator,
-			cancelCtx:                cancelCtx,
-			failoverLastSuccessModel: a.model,
-		})
+		ctx = withTypedChatModelAgentExecCtx(ctx, p.typedChatModelAgentExecCtx)
 
 		if checkPreExecCancel(cancelCtx, p.generator) {
 			return
@@ -1188,13 +1324,7 @@ func (a *TypedChatModelAgent[M]) buildMessageReActRunFunc(_ context.Context, bc 
 			return
 		}
 
-		ctx = withTypedChatModelAgentExecCtx(ctx, &chatModelAgentExecCtx{
-			runtimeReturnDirectly:    mp.returnDirectly,
-			generator:                mp.generator,
-			cancelCtx:                cancelCtx,
-			failoverLastSuccessModel: msgModel,
-			afterToolCallsHook:       mp.afterToolCallsHook,
-		})
+		ctx = withTypedChatModelAgentExecCtx(ctx, mp.typedChatModelAgentExecCtx)
 
 		if checkPreExecCancel(cancelCtx, mp.generator) {
 			return
@@ -1207,6 +1337,7 @@ func (a *TypedChatModelAgent[M]) buildMessageReActRunFunc(_ context.Context, bc 
 
 		var runOpts []compose.Option
 		runOpts = append(runOpts, mp.composeOpts...)
+		runOpts = append(runOpts, toolDispatchOption[Message](ctx))
 		if a.toolsConfig.EmitInternalEvents {
 			runOpts = append(runOpts, compose.WithToolsNodeOption(compose.WithToolOption(withAgentToolEventGenerator(mp.generator))))
 		}
@@ -1318,13 +1449,7 @@ func (a *TypedChatModelAgent[M]) buildAgenticReActRunFunc(_ context.Context, bc 
 			return
 		}
 
-		ctx = withTypedChatModelAgentExecCtx(ctx, &typedChatModelAgentExecCtx[*schema.AgenticMessage]{
-			runtimeReturnDirectly:    ap.returnDirectly,
-			generator:                ap.generator,
-			cancelCtx:                cancelCtx,
-			failoverLastSuccessModel: agenticModel,
-			afterToolCallsHook:       ap.afterToolCallsHook,
-		})
+		ctx = withTypedChatModelAgentExecCtx(ctx, ap.typedChatModelAgentExecCtx)
 
 		if checkPreExecCancel(cancelCtx, ap.generator) {
 			return
@@ -1334,6 +1459,7 @@ func (a *TypedChatModelAgent[M]) buildAgenticReActRunFunc(_ context.Context, bc 
 
 		var runOpts []compose.Option
 		runOpts = append(runOpts, ap.composeOpts...)
+		runOpts = append(runOpts, toolDispatchOption[*schema.AgenticMessage](ctx))
 		if a.toolsConfig.EmitInternalEvents {
 			runOpts = append(runOpts, compose.WithToolsNodeOption(compose.WithToolOption(withTypedAgentToolEventGenerator[*schema.AgenticMessage](ap.generator))))
 		}
@@ -1445,19 +1571,15 @@ func (a *TypedChatModelAgent[M]) getRunFunc(ctx context.Context) (context.Contex
 }
 
 func (a *TypedChatModelAgent[M]) Run(ctx context.Context, input *TypedAgentInput[M], opts ...AgentRunOption) *AsyncIterator[*TypedAgentEvent[M]] {
-	iterator, generator := NewAsyncIteratorPair[*TypedAgentEvent[M]]()
-
-	o := getCommonOptions(nil, opts...)
-	cancelCtx, cancelCtxOwned := resolveRunCancelContext(ctx, o)
+	start := a.agentStart(ctx, opts)
+	iterator, execCtx := start.iterator, start.execCtx
+	generator := execCtx.generator
+	cancelCtx, cancelCtxOwned := execCtx.cancelCtx, start.cancelCtxOwned
 	var abortOnlyCancel context.CancelFunc
 	if cancelCtxOwned && cancelCtx != nil && cancelCtx.abortOnly {
 		ctx, abortOnlyCancel = withAbortOnlyCancelContext(ctx, cancelCtx)
 	}
-	ctx = withTypedChatModelAgentExecCtx(ctx, &typedChatModelAgentExecCtx[M]{
-		generator:                generator,
-		cancelCtx:                cancelCtx,
-		failoverLastSuccessModel: a.model,
-	})
+	ctx = withTypedChatModelAgentExecCtx(ctx, execCtx)
 
 	ctx, run, bc, err := a.getRunFunc(ctx)
 	if err != nil {
@@ -1504,26 +1626,20 @@ func (a *TypedChatModelAgent[M]) Run(ctx context.Context, input *TypedAgentInput
 			generator.Close()
 		}()
 
-		var (
-			instruction    string
-			returnDirectly map[string]bool
-		)
-
+		var instruction string
 		if bc != nil {
 			instruction = bc.instruction
-			returnDirectly = bc.returnDirectly
+			execCtx.runtimeReturnDirectly = bc.returnDirectly
 		}
+		execCtx.afterToolCallsHook = runOps.afterToolCallsHook
 
 		run(ctx, &typedRunParams[M]{
-			input:              input,
-			generator:          generator,
-			store:              newBridgeStore(),
-			instruction:        instruction,
-			returnDirectly:     returnDirectly,
-			cancelCtx:          cancelCtx,
-			cancelCtxOwned:     cancelCtxOwned,
-			composeOpts:        co,
-			afterToolCallsHook: runOps.afterToolCallsHook,
+			typedChatModelAgentExecCtx: execCtx,
+			input:                      input,
+			store:                      newBridgeStore(),
+			instruction:                instruction,
+			cancelCtxOwned:             cancelCtxOwned,
+			composeOpts:                co,
 		})
 	}()
 
@@ -1534,19 +1650,15 @@ func (a *TypedChatModelAgent[M]) Run(ctx context.Context, input *TypedAgentInput
 }
 
 func (a *TypedChatModelAgent[M]) Resume(ctx context.Context, info *ResumeInfo, opts ...AgentRunOption) *AsyncIterator[*TypedAgentEvent[M]] {
-	iterator, generator := NewAsyncIteratorPair[*TypedAgentEvent[M]]()
-
-	o := getCommonOptions(nil, opts...)
-	cancelCtx, cancelCtxOwned := resolveRunCancelContext(ctx, o)
+	start := a.agentStart(ctx, opts)
+	iterator, execCtx := start.iterator, start.execCtx
+	generator := execCtx.generator
+	cancelCtx, cancelCtxOwned := execCtx.cancelCtx, start.cancelCtxOwned
 	var abortOnlyCancel context.CancelFunc
 	if cancelCtxOwned && cancelCtx != nil && cancelCtx.abortOnly {
 		ctx, abortOnlyCancel = withAbortOnlyCancelContext(ctx, cancelCtx)
 	}
-	ctx = withTypedChatModelAgentExecCtx(ctx, &typedChatModelAgentExecCtx[M]{
-		generator:                generator,
-		cancelCtx:                cancelCtx,
-		failoverLastSuccessModel: a.model,
-	})
+	ctx = withTypedChatModelAgentExecCtx(ctx, execCtx)
 
 	ctx, run, bc, err := a.getRunFunc(ctx)
 	if err != nil {
@@ -1643,26 +1755,20 @@ func (a *TypedChatModelAgent[M]) Resume(ctx context.Context, info *ResumeInfo, o
 			generator.Close()
 		}()
 
-		var (
-			instruction    string
-			returnDirectly map[string]bool
-		)
-
+		var instruction string
 		if bc != nil {
 			instruction = bc.instruction
-			returnDirectly = bc.returnDirectly
+			execCtx.runtimeReturnDirectly = bc.returnDirectly
 		}
+		execCtx.afterToolCallsHook = resumeRunOps.afterToolCallsHook
 
 		run(ctx, &typedRunParams[M]{
-			input:              &TypedAgentInput[M]{EnableStreaming: info.EnableStreaming},
-			generator:          generator,
-			store:              newResumeBridgeStore(bridgeCheckpointID, stateByte),
-			instruction:        instruction,
-			returnDirectly:     returnDirectly,
-			cancelCtx:          cancelCtx,
-			cancelCtxOwned:     cancelCtxOwned,
-			composeOpts:        co,
-			afterToolCallsHook: resumeRunOps.afterToolCallsHook,
+			typedChatModelAgentExecCtx: execCtx,
+			input:                      &TypedAgentInput[M]{EnableStreaming: info.EnableStreaming},
+			store:                      newResumeBridgeStore(bridgeCheckpointID, stateByte),
+			instruction:                instruction,
+			cancelCtxOwned:             cancelCtxOwned,
+			composeOpts:                co,
 		})
 	}()
 

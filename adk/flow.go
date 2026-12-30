@@ -349,6 +349,48 @@ func buildDefaultHistoryRewriter(agentName string) HistoryRewriter {
 	}
 }
 
+func onAgentStart[M MessageType](ctx context.Context, agent TypedAgent[M], input callbacks.CallbackInput,
+	cancelCtx *cancelContext, opts []AgentRunOption) (context.Context, []AgentRunOption) {
+	cm, ok := agent.(*TypedChatModelAgent[M])
+	if !ok {
+		// Hide the parent's event sink from a nested agent, but keep the
+		// nesting marker for cancellation through transparent wrappers.
+		if hasActiveChatModelAgentExecCtx(ctx) {
+			ctx = context.WithValue(ctx, chatModelAgentExecCtxKey{}, struct{}{})
+		}
+		return callbacks.OnStart(ctx, input), opts
+	}
+	start := cm.agentStart(withCancelContext(ctx, cancelCtx), opts)
+	ctx = callbacks.OnStart(withTypedChatModelAgentExecCtx(ctx, start.execCtx), input)
+	return ctx, append(opts[:len(opts):len(opts)], WrapImplSpecificOptFn(func(o *typedAgentStart[M]) {
+		*o = *start
+	}))
+}
+
+// When a transfer or a routing error bypasses the model agent's Resume,
+// finish its OnStart queue here. If routing failed, no agent owns the
+// queued streams, so release them before returning the error.
+func finishAgentStart[M MessageType](opts []AgentRunOption, routeErr error) *AsyncIterator[*TypedAgentEvent[M]] {
+	start := GetImplSpecificOptions[typedAgentStart[M]](nil, opts...)
+	if start.execCtx == nil {
+		if routeErr != nil {
+			return typedErrorIter[M](routeErr)
+		}
+		return nil
+	}
+	start.execCtx.generator.Close()
+	if start.cancelCtxOwned {
+		start.execCtx.cancelCtx.markDone()
+	}
+	if routeErr != nil {
+		for ev, ok := start.iterator.Next(); ok; ev, ok = start.iterator.Next() {
+			closeEventStream(ev)
+		}
+		return typedErrorIter[M](routeErr)
+	}
+	return start.iterator
+}
+
 func (a *flowAgent) Run(ctx context.Context, input *AgentInput, opts ...AgentRunOption) *AsyncIterator[*AgentEvent] {
 	agentName := a.Name(ctx)
 
@@ -374,7 +416,7 @@ func (a *flowAgent) Run(ctx context.Context, input *AgentInput, opts ...AgentRun
 	agentType := getAgentType(a.Agent)
 	ctx = initAgentCallbacks(ctx, agentName, agentType, filterOptions(agentName, opts)...)
 	cbInput := &AgentCallbackInput{Input: processedInput}
-	ctx = callbacks.OnStart(ctx, cbInput)
+	ctx, agentOpts := onAgentStart[Message](ctx, a.Agent, cbInput, cancelCtx, filterOptions(agentName, opts))
 
 	input = processedInput
 
@@ -386,12 +428,16 @@ func (a *flowAgent) Run(ctx context.Context, input *AgentInput, opts ...AgentRun
 		return wrapIterWithOnEnd(ctx, iter)
 	}
 
-	aIter := a.Agent.Run(withCancelContext(ctx, cancelCtx), input, filterOptions(agentName, opts)...)
+	aIter := a.Agent.Run(withCancelContext(ctx, cancelCtx), input, agentOpts...)
 
+	return a.forwardEvents(ctx, ctxForSubAgents, cancelCtx, opts, aIter, nil)
+}
+
+func (a *flowAgent) forwardEvents(ctx, ctxForSubAgents context.Context, cancelCtx *cancelContext,
+	opts []AgentRunOption, iter, resumedChild *AsyncIterator[*AgentEvent]) *AsyncIterator[*AgentEvent] {
 	iterator, generator := NewAsyncIteratorPair[*AgentEvent]()
-
-	go a.run(withCancelContext(ctx, cancelCtx), withCancelContext(ctxForSubAgents, cancelCtx), runCtx, aIter, generator, filterCancelOption(opts)...)
-
+	go a.run(withCancelContext(ctx, cancelCtx), withCancelContext(ctxForSubAgents, cancelCtx),
+		iter, resumedChild, generator, filterCancelOption(opts)...)
 	return wrapIterWithCancelCtx(iterator, cancelCtx)
 }
 
@@ -408,7 +454,7 @@ func (a *flowAgent) Resume(ctx context.Context, info *ResumeInfo, opts ...AgentR
 	agentType := getAgentType(a.Agent)
 	ctx = initAgentCallbacks(ctx, agentName, agentType, filterOptions(agentName, opts)...)
 	cbInput := &AgentCallbackInput{ResumeInfo: info}
-	ctx = callbacks.OnStart(ctx, cbInput)
+	ctx, agentOpts := onAgentStart[Message](ctx, a.Agent, cbInput, cancelCtx, opts)
 
 	if info.WasInterrupted {
 		if ra, ok := a.Agent.(ResumableAgent); ok {
@@ -420,11 +466,9 @@ func (a *flowAgent) Resume(ctx context.Context, info *ResumeInfo, opts ...AgentR
 				return wrapIterWithOnEnd(ctx, aIter)
 			}
 
-			aIter := ra.Resume(withCancelContext(ctx, cancelCtx), info, opts...)
+			aIter := ra.Resume(withCancelContext(ctx, cancelCtx), info, agentOpts...)
 
-			iterator, generator := NewAsyncIteratorPair[*AgentEvent]()
-			go a.run(withCancelContext(ctx, cancelCtx), withCancelContext(ctxForSubAgents, cancelCtx), getRunCtx(ctxForSubAgents), aIter, generator, filterCancelOption(opts)...)
-			return wrapIterWithCancelCtx(iterator, cancelCtx)
+			return a.forwardEvents(ctx, ctxForSubAgents, cancelCtx, opts, aIter, nil)
 		}
 
 		if cancelCtx != nil {
@@ -439,7 +483,7 @@ func (a *flowAgent) Resume(ctx context.Context, info *ResumeInfo, opts ...AgentR
 		if cancelCtx != nil {
 			cancelCtx.markDone()
 		}
-		return wrapIterWithOnEnd(ctx, genErrorIter(err))
+		return wrapIterWithOnEnd(ctx, finishAgentStart[Message](agentOpts, err))
 	}
 
 	subAgent := a.getAgent(ctxForSubAgents, nextAgentName)
@@ -447,7 +491,7 @@ func (a *flowAgent) Resume(ctx context.Context, info *ResumeInfo, opts ...AgentR
 		if len(a.subAgents) == 0 {
 			if ra, ok := a.Agent.(ResumableAgent); ok {
 				ctx = withCancelContext(ctx, cancelCtx)
-				innerIter := ra.Resume(ctx, info, filterCancelOption(opts)...)
+				innerIter := ra.Resume(ctx, info, filterCancelOption(agentOpts)...)
 				return wrapIterWithCancelCtx(wrapIterWithOnEnd(ctx, innerIter), cancelCtx)
 			}
 			return wrapIterWithOnEnd(ctx, genErrorIter(fmt.Errorf(
@@ -457,7 +501,15 @@ func (a *flowAgent) Resume(ctx context.Context, info *ResumeInfo, opts ...AgentR
 		if cancelCtx != nil {
 			cancelCtx.markDone()
 		}
-		return wrapIterWithOnEnd(ctx, genErrorIter(fmt.Errorf("failed to resume agent: sub-agent '%s' not found in agent '%s'", nextAgentName, agentName)))
+		err = fmt.Errorf("failed to resume agent: sub-agent '%s' not found in agent '%s'", nextAgentName, agentName)
+		return wrapIterWithOnEnd(ctx, finishAgentStart[Message](agentOpts, err))
+	}
+
+	// A transfer in either direction skips this agent's Resume. Forward
+	// its OnStart events first and stop before the next agent on Exit.
+	events := finishAgentStart[Message](agentOpts, nil)
+	if events != nil && exitRequested[Message](ctx) {
+		return a.forwardEvents(ctx, ctxForSubAgents, cancelCtx, opts, events, nil)
 	}
 
 	ctxForSubAgents = withCancelContext(ctxForSubAgents, cancelCtx)
@@ -465,6 +517,9 @@ func (a *flowAgent) Resume(ctx context.Context, info *ResumeInfo, opts ...AgentR
 	childCancelCtx := deriveCheckpointAwareSubAgentCancelContext(ctxForSubAgents, filteredOpts)
 	childOpts := appendCancelContextOption(filteredOpts, childCancelCtx)
 	innerIter := subAgent.Resume(ctxForSubAgents, info, childOpts...)
+	if events != nil {
+		return a.forwardEvents(ctx, ctxForSubAgents, cancelCtx, opts, events, innerIter)
+	}
 	return wrapIterWithCancelCtx(wrapIterWithOnEnd(ctx, innerIter), cancelCtx)
 }
 
@@ -481,8 +536,7 @@ type DeterministicTransferConfig struct {
 func (a *flowAgent) run(
 	ctx context.Context,
 	ctxForSubAgents context.Context,
-	runCtx *runContext,
-	aIter *AsyncIterator[*AgentEvent],
+	aIter, resumedChild *AsyncIterator[*AgentEvent],
 	generator *AsyncGenerator[*AgentEvent],
 	opts ...AgentRunOption) {
 
@@ -502,6 +556,7 @@ func (a *flowAgent) run(
 		generator.Close()
 	}()
 
+	runCtx := getRunCtx(ctxForSubAgents)
 	var lastAction *AgentAction
 	for {
 		event, ok := aIter.Next()
@@ -540,6 +595,13 @@ func (a *flowAgent) run(
 		setAutomaticClose(event)
 		cbGen.Send(copied)
 		generator.Send(event)
+	}
+
+	if resumedChild != nil {
+		// A resumed child already handled its actions. Replaying them here
+		// could transfer back to the parent a second time.
+		forwardAgentEvents(resumedChild, cbGen, generator)
+		return
 	}
 
 	var destName string
@@ -593,6 +655,13 @@ func exactRunPathMatch(aPath, bPath []RunStep) bool {
 	return true
 }
 
+func forwardAgentEvents(iter *AsyncIterator[*AgentEvent], cbGen, outGen *AsyncGenerator[*AgentEvent]) {
+	for event, ok := iter.Next(); ok; event, ok = iter.Next() {
+		cbGen.Send(copyTypedAgentEvent(event))
+		outGen.Send(event)
+	}
+}
+
 func wrapIterWithOnEnd(ctx context.Context, iter *AsyncIterator[*AgentEvent]) *AsyncIterator[*AgentEvent] {
 	cbIter, cbGen := NewAsyncIteratorPair[*AgentEvent]()
 	cbOutput := &AgentCallbackOutput{Events: cbIter}
@@ -604,15 +673,7 @@ func wrapIterWithOnEnd(ctx context.Context, iter *AsyncIterator[*AgentEvent]) *A
 			cbGen.Close()
 			outGen.Close()
 		}()
-		for {
-			event, ok := iter.Next()
-			if !ok {
-				break
-			}
-			copied := copyTypedAgentEvent(event)
-			cbGen.Send(copied)
-			outGen.Send(event)
-		}
+		forwardAgentEvents(iter, cbGen, outGen)
 	}()
 	return outIter
 }
@@ -665,9 +726,9 @@ func (a *typedFlowAgent[M]) Run(ctx context.Context, input *TypedAgentInput[M], 
 	agentType := getTypedAgentType(a.TypedAgent)
 	ctx = initAgenticCallbacks(ctx, agentName, agentType, filterOptions(agentName, opts)...)
 	cbInput := &TypedAgentCallbackInput[*schema.AgenticMessage]{Input: any(input).(*TypedAgentInput[*schema.AgenticMessage])}
-	ctx = callbacks.OnStart(ctx, cbInput)
+	ctx, agentOpts := onAgentStart[M](ctx, a.TypedAgent, cbInput, cancelCtx, filterOptions(agentName, opts))
 
-	aIter := a.TypedAgent.Run(withCancelContext(ctx, cancelCtx), input, filterOptions(agentName, opts)...)
+	aIter := a.TypedAgent.Run(withCancelContext(ctx, cancelCtx), input, agentOpts...)
 
 	iterator, generator := NewAsyncIteratorPair[*TypedAgentEvent[M]]()
 
@@ -689,11 +750,11 @@ func (a *typedFlowAgent[M]) Resume(ctx context.Context, info *ResumeInfo, opts .
 	agentType := getTypedAgentType(a.TypedAgent)
 	ctx = initAgenticCallbacks(ctx, agentName, agentType, filterOptions(agentName, opts)...)
 	cbInput := &TypedAgentCallbackInput[*schema.AgenticMessage]{ResumeInfo: info}
-	ctx = callbacks.OnStart(ctx, cbInput)
+	ctx, agentOpts := onAgentStart[M](ctx, a.TypedAgent, cbInput, cancelCtx, opts)
 
 	if info.WasInterrupted {
 		if ra, ok := a.TypedAgent.(TypedResumableAgent[M]); ok {
-			aIter := ra.Resume(withCancelContext(ctx, cancelCtx), info, opts...)
+			aIter := ra.Resume(withCancelContext(ctx, cancelCtx), info, agentOpts...)
 
 			iterator, generator := NewAsyncIteratorPair[*TypedAgentEvent[M]]()
 			go a.run(withCancelContext(ctx, cancelCtx), withCancelContext(ctxForSubAgents, cancelCtx), getRunCtx(ctxForSubAgents), aIter, generator, filterCancelOption(opts)...)
@@ -712,12 +773,12 @@ func (a *typedFlowAgent[M]) Resume(ctx context.Context, info *ResumeInfo, opts .
 		if cancelCtx != nil {
 			cancelCtx.markDone()
 		}
-		return typedErrorIterWithOnEnd[M](ctx, err)
+		return typedWrapIterWithOnEnd(ctx, finishAgentStart[M](agentOpts, err))
 	}
 
 	if ra, ok := a.TypedAgent.(TypedResumableAgent[M]); ok {
 		ctx = withCancelContext(ctx, cancelCtx)
-		innerIter := ra.Resume(ctx, info, filterCancelOption(opts)...)
+		innerIter := ra.Resume(ctx, info, filterCancelOption(agentOpts)...)
 		return wrapIterWithCancelCtx(typedWrapIterWithOnEnd(ctx, innerIter), cancelCtx)
 	}
 	return typedErrorIterWithOnEnd[M](ctx, fmt.Errorf(

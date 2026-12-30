@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/eino/components/model"
@@ -64,8 +65,8 @@ func (e *RetryExhaustedError) Unwrap() error {
 	return ErrExceedMaxRetries
 }
 
-// WillRetryError is emitted when a retryable error occurs and a retry will be attempted.
-// It allows end-users to observe retry events in real-time via AgentEvent.
+// WillRetryError reports a retry decision through AgentEvent. A rejected
+// stream carries this error even if a manual exit prevents the next attempt.
 //
 // Field design rationale:
 //   - ErrStr (exported): Stores the error message string for Gob serialization during checkpointing.
@@ -280,15 +281,56 @@ func defaultBackoff(_ context.Context, attempt int) time.Duration {
 	return delay + jitter
 }
 
-func genErrWrapper(ctx context.Context, maxRetries, attempt int, isRetryAbleFunc func(ctx context.Context, err error) bool) func(error) error {
-	return func(err error) error {
-		isRetryAble := isRetryAbleFunc == nil || isRetryAbleFunc(ctx, err)
-		hasRetriesLeft := attempt < maxRetries
+// A failed event stream may be read before or after its retry predicate runs.
+// Share the actual decision with the reader instead of calling the predicate
+// twice. A later exit can still prevent the next model call.
+type streamAttemptKey int
 
-		if isRetryAble && hasRetriesLeft {
-			return &WillRetryError{ErrStr: err.Error(), RetryAttempt: attempt, err: err}
+const (
+	legacyRetryKey streamAttemptKey = iota
+	failoverKey
+)
+
+type streamAttempt struct {
+	done  chan struct{}
+	retry bool
+}
+
+type streamAttempts struct{ pending *streamAttempt }
+
+func (a *streamAttempts) begin(ctx context.Context, key streamAttemptKey) context.Context {
+	a.finish(true)
+	a.pending = &streamAttempt{done: make(chan struct{})}
+	return context.WithValue(ctx, key, a.pending)
+}
+
+func (a *streamAttempts) finish(retry bool) {
+	if a.pending != nil {
+		a.pending.retry = retry
+		close(a.pending.done)
+		a.pending = nil
+	}
+}
+
+func (s *streamAttempt) willRetry() bool {
+	<-s.done
+	return s.retry
+}
+
+func genErrWrapper(ctx context.Context, maxRetries, attempt int, isRetryAbleFunc func(ctx context.Context, err error) bool) func(error) error {
+	pending, _ := ctx.Value(legacyRetryKey).(*streamAttempt)
+	return func(err error) error {
+		if attempt >= maxRetries {
+			return err
 		}
-		return err
+		if pending != nil {
+			if !pending.willRetry() {
+				return err
+			}
+		} else if isRetryAbleFunc != nil && !isRetryAbleFunc(ctx, err) {
+			return err
+		}
+		return &WillRetryError{ErrStr: err.Error(), RetryAttempt: attempt, err: err}
 	}
 }
 
@@ -329,6 +371,32 @@ func newTypedRetryModelWrapper[M MessageType](inner model.BaseModel[M], config *
 	return &typedRetryModelWrapper[M]{inner: inner, config: config}
 }
 
+func (r *typedRetryModelWrapper[M]) backoff(ctx context.Context, attempt int) time.Duration {
+	if r.config.BackoffFunc != nil {
+		return r.config.BackoffFunc(ctx, attempt)
+	}
+	return defaultBackoff(ctx, attempt)
+}
+
+func (r *typedRetryModelWrapper[M]) retryDecision(ctx context.Context, attempt *TypedRetryContext[M]) *TypedRetryDecision[M] {
+	if !exitRequested[M](ctx) {
+		if decision := r.config.ShouldRetry(ctx, attempt); decision != nil {
+			return decision
+		}
+	}
+	return &TypedRetryDecision[M]{}
+}
+
+// Publish the verdict for an already visible stream before calling BackoffFunc.
+// The callback may wait for the consumer to observe that rejection.
+func (r *typedRetryModelWrapper[M]) waitAfterDecision(ctx context.Context, attempt int, decision *TypedRetryDecision[M], modelErr error) (bool, error) {
+	delay := decision.Backoff
+	if delay == 0 && !exitRequested[M](ctx) {
+		delay = r.backoff(ctx, attempt)
+	}
+	return r.waitForRetry(ctx, delay, modelErr)
+}
+
 func (r *typedRetryModelWrapper[M]) Generate(ctx context.Context, input []M, opts ...model.Option) (M, error) {
 	if r.config.ShouldRetry != nil {
 		return generateWithShouldRetry(r, ctx, input, opts...)
@@ -336,16 +404,19 @@ func (r *typedRetryModelWrapper[M]) Generate(ctx context.Context, input []M, opt
 	return r.generateLegacy(ctx, input, opts...)
 }
 
-func (r *typedRetryModelWrapper[M]) generateLegacy(ctx context.Context, input []M, opts ...model.Option) (zero M, _ error) {
+func (r *typedRetryModelWrapper[M]) canRetryLegacy(ctx context.Context, err error) bool {
 	isRetryAble := r.config.IsRetryAble
 	if isRetryAble == nil {
 		isRetryAble = defaultIsRetryAble
 	}
-	backoffFunc := r.config.BackoffFunc
-	if backoffFunc == nil {
-		backoffFunc = defaultBackoff
+	// IsRetryAble can itself send an Exit.
+	if exitRequested[M](ctx) {
+		return false
 	}
+	return isRetryAble(ctx, err) && !exitRequested[M](ctx)
+}
 
+func (r *typedRetryModelWrapper[M]) generateLegacy(ctx context.Context, input []M, opts ...model.Option) (zero M, _ error) {
 	var lastErr error
 	for attempt := 0; attempt <= r.config.MaxRetries; attempt++ {
 		out, err := r.inner.Generate(ctx, input, opts...)
@@ -361,14 +432,14 @@ func (r *typedRetryModelWrapper[M]) generateLegacy(ctx context.Context, input []
 			return zero, err
 		}
 
-		if !isRetryAble(ctx, err) {
+		if !r.canRetryLegacy(ctx, err) {
 			return zero, err
 		}
 
 		lastErr = err
 		if attempt < r.config.MaxRetries {
-			if err := r.contextAwareSleep(ctx, backoffFunc(ctx, attempt+1)); err != nil {
-				return zero, err
+			if retry, waitErr := r.waitForRetry(ctx, r.backoff(ctx, attempt+1), lastErr); !retry {
+				return zero, waitErr
 			}
 		}
 	}
@@ -377,15 +448,10 @@ func (r *typedRetryModelWrapper[M]) generateLegacy(ctx context.Context, input []
 }
 
 func generateWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx context.Context, input []M, opts ...model.Option) (M, error) {
-	backoffFunc := r.config.BackoffFunc
-	if backoffFunc == nil {
-		backoffFunc = defaultBackoff
-	}
-
 	execCtx := getTypedChatModelAgentExecCtx[M](ctx)
 
-	currentInput := input
-	currentOpts := opts
+	current := retryInput[M]{messages: input, opts: opts}
+	var previous M
 	var lastErr error
 	var zero M
 
@@ -408,10 +474,17 @@ func generateWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx co
 		if execCtx != nil {
 			execCtx.suppressEventSend = true
 		}
-		out, err := r.inner.Generate(ctx, currentInput, currentOpts...)
+		out, err := r.inner.Generate(current.context(ctx), current.messages, current.opts...)
 		if execCtx != nil {
 			execCtx.suppressEventSend = false
 		}
+		if isExitBeforeModel(err) {
+			if previous != nil {
+				return previous, nil
+			}
+			return zero, err
+		}
+		current.persistHistory(ctx, err)
 
 		if err != nil {
 			if _, ok := compose.ExtractInterruptInfo(err); ok {
@@ -425,18 +498,15 @@ func generateWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx co
 
 		retryCtx := &TypedRetryContext[M]{
 			RetryAttempt:  attempt + 1,
-			InputMessages: currentInput,
-			Options:       currentOpts,
+			InputMessages: current.messages,
+			Options:       current.opts,
 			OutputMessage: out,
 			Err:           err,
 		}
-		decision := r.config.ShouldRetry(ctx, retryCtx)
-		if decision == nil {
-			decision = &TypedRetryDecision[M]{}
-		}
+		decision := r.retryDecision(ctx, retryCtx)
 
-		if !decision.Retry {
-			if decision.RewriteError != nil {
+		if !decision.Retry || exitRequested[M](ctx) {
+			if !decision.Retry && decision.RewriteError != nil {
 				return zero, decision.RewriteError
 			}
 			if err != nil {
@@ -458,40 +528,45 @@ func generateWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx co
 			break
 		}
 
-		applyDecisionForRetry(&currentInput, &currentOpts, ctx, decision)
-
-		delay := decision.Backoff
-		if delay == 0 {
-			delay = backoffFunc(ctx, attempt+1)
+		if retry, waitErr := r.waitAfterDecision(ctx, attempt+1, decision, err); !retry {
+			if waitErr != nil {
+				return zero, waitErr
+			}
+			return out, nil
 		}
-
-		if err := r.contextAwareSleep(ctx, delay); err != nil {
-			return zero, err
-		}
+		previous = out
+		current.prepare(decision)
 	}
 
 	return zero, &RetryExhaustedError{LastErr: lastErr, TotalRetries: r.config.MaxRetries}
 }
 
-func (r *typedRetryModelWrapper[M]) contextAwareSleep(ctx context.Context, delay time.Duration) error {
-	if delay <= 0 {
-		return nil
+// An event consumer can exit while the next attempt is pending. Return the
+// actual model error on exit, not the placeholder used for retry exhaustion.
+func (r *typedRetryModelWrapper[M]) waitForRetry(ctx context.Context, delay time.Duration, modelErr error) (bool, error) {
+	if delay > 0 && !exitRequested[M](ctx) {
+		var wake <-chan struct{}
+		if e := getTypedChatModelAgentExecCtx[M](ctx); e != nil {
+			wake = e.retryWake
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-wake:
+			return false, modelErr
+		case <-timer.C:
+		}
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(delay):
-		return nil
+	if exitRequested[M](ctx) {
+		return false, modelErr
 	}
+	return true, nil
 }
 
 func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx context.Context, input []M, opts ...model.Option) (
 	*schema.StreamReader[M], error) {
-
-	backoffFunc := r.config.BackoffFunc
-	if backoffFunc == nil {
-		backoffFunc = defaultBackoff
-	}
 
 	defer func() {
 		_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
@@ -502,8 +577,8 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 
 	execCtx := getTypedChatModelAgentExecCtx[M](ctx)
 
-	currentInput := input
-	currentOpts := opts
+	current := retryInput[M]{messages: input, opts: opts}
+	var previous M
 	var lastErr error
 	var curSignal *retryVerdictSignal
 
@@ -534,7 +609,15 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 			execCtx.retryVerdictSignal = signal
 		}
 
-		stream, err := r.inner.Stream(ctx, currentInput, currentOpts...)
+		stream, err := r.inner.Stream(current.context(ctx), current.messages, current.opts...)
+		if isExitBeforeModel(err) {
+			signal.ch <- retryVerdict{WillRetry: false}
+			if previous != nil {
+				return schema.StreamReaderFromArray([]M{previous}), nil
+			}
+			return nil, err
+		}
+		current.persistHistory(ctx, err)
 		if err != nil {
 			// Defensive no-op: when Stream() returns an error, no stream exists, so
 			// eventSenderModel never creates the StreamReaderWithConvert hooks that would
@@ -554,32 +637,26 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 
 			retryCtx := &TypedRetryContext[M]{
 				RetryAttempt:  attempt + 1,
-				InputMessages: currentInput,
-				Options:       currentOpts,
+				InputMessages: current.messages,
+				Options:       current.opts,
 				Err:           err,
 			}
-			decision := r.config.ShouldRetry(ctx, retryCtx)
-			if decision == nil {
-				decision = &TypedRetryDecision[M]{}
-			}
+			decision := r.retryDecision(ctx, retryCtx)
 
-			if !decision.Retry {
-				if decision.RewriteError != nil {
-					return nil, decision.RewriteError
-				}
+			if !decision.Retry && decision.RewriteError != nil {
+				return nil, decision.RewriteError
+			}
+			if !decision.Retry || exitRequested[M](ctx) {
 				return nil, err
 			}
 
 			lastErr = err
+			previous = nil
 			if attempt < r.config.MaxRetries {
-				applyDecisionForRetry(&currentInput, &currentOpts, ctx, decision)
-				delay := decision.Backoff
-				if delay == 0 {
-					delay = backoffFunc(ctx, attempt+1)
+				if retry, waitErr := r.waitAfterDecision(ctx, attempt+1, decision, lastErr); !retry {
+					return nil, waitErr
 				}
-				if err := r.contextAwareSleep(ctx, delay); err != nil {
-					return nil, err
-				}
+				current.prepare(decision)
 			}
 			continue
 		}
@@ -603,15 +680,12 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 
 		retryCtx := &TypedRetryContext[M]{
 			RetryAttempt:  attempt + 1,
-			InputMessages: currentInput,
-			Options:       currentOpts,
+			InputMessages: current.messages,
+			Options:       current.opts,
 			OutputMessage: msg,
 			Err:           streamErr,
 		}
-		decision := r.config.ShouldRetry(ctx, retryCtx)
-		if decision == nil {
-			decision = &TypedRetryDecision[M]{}
-		}
+		decision := r.retryDecision(ctx, retryCtx)
 
 		if !decision.Retry {
 			signal.ch <- retryVerdict{WillRetry: false}
@@ -637,42 +711,81 @@ func streamWithShouldRetry[M MessageType](r *typedRetryModelWrapper[M], ctx cont
 			Err:          verdictErr,
 			RejectReason: decision.RejectReason,
 		}
-		returnCopy.Close()
-
 		lastErr = verdictErr
 
-		if attempt < r.config.MaxRetries {
-			applyDecisionForRetry(&currentInput, &currentOpts, ctx, decision)
-			delay := decision.Backoff
-			if delay == 0 {
-				delay = backoffFunc(ctx, attempt+1)
+		if attempt < r.config.MaxRetries || exitRequested[M](ctx) {
+			if retry, waitErr := r.waitAfterDecision(ctx, attempt+1, decision, streamErr); !retry {
+				if waitErr != nil {
+					returnCopy.Close()
+					return nil, waitErr
+				}
+				return returnCopy, nil
 			}
-			if err := r.contextAwareSleep(ctx, delay); err != nil {
-				return nil, err
-			}
+			previous = msg
+			current.prepare(decision)
 		}
+		returnCopy.Close()
 	}
 
 	return nil, &RetryExhaustedError{LastErr: lastErr, TotalRetries: r.config.MaxRetries}
 }
 
-func applyDecisionForRetry[M MessageType](currentInput *[]M, currentOpts *[]model.Option, ctx context.Context, decision *TypedRetryDecision[M]) {
+// Prepare the next request without changing conversation history. Backoff
+// or WrapModel can still exit before the model receives the new input.
+type retryInput[M MessageType] struct {
+	messages   []M
+	opts       []model.Option
+	dispatched *uint32
+}
+
+func (in *retryInput[M]) prepare(decision *TypedRetryDecision[M]) {
+	in.dispatched = nil
 	if decision.ModifiedInputMessages != nil {
-		*currentInput = decision.ModifiedInputMessages
+		in.messages = decision.ModifiedInputMessages
 		if decision.PersistModifiedInputMessages {
-			modifiedInput := *currentInput
-			_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
-				st.Messages = modifiedInput
-				return nil
-			})
+			in.dispatched = new(uint32)
 		}
 	}
-
 	if decision.AdditionalOptions != nil {
-		cloned := make([]model.Option, len(*currentOpts), len(*currentOpts)+len(decision.AdditionalOptions))
-		copy(cloned, *currentOpts)
-		*currentOpts = append(cloned, decision.AdditionalOptions...)
+		cloned := make([]model.Option, len(in.opts), len(in.opts)+len(decision.AdditionalOptions))
+		copy(cloned, in.opts)
+		in.opts = append(cloned, decision.AdditionalOptions...)
 	}
+}
+
+// A wrapper can exit and return its own error or a prior model error.
+// Record dispatch independently of that error. A child agent running inside
+// the wrapper inherits the context but must not mark its parent as dispatched.
+type retryDispatchKey[M MessageType] struct {
+	owner *typedChatModelAgentExecCtx[M]
+}
+
+func (in *retryInput[M]) context(ctx context.Context) context.Context {
+	if in.dispatched == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, retryDispatchKey[M]{owner: getTypedChatModelAgentExecCtx[M](ctx)}, in.dispatched)
+}
+
+func markRetryDispatch[M MessageType](ctx context.Context) {
+	if dispatched, ok := ctx.Value(retryDispatchKey[M]{owner: getTypedChatModelAgentExecCtx[M](ctx)}).(*uint32); ok {
+		atomic.StoreUint32(dispatched, 1)
+	}
+}
+
+func (in *retryInput[M]) persistHistory(ctx context.Context, err error) {
+	if in.dispatched == nil {
+		return
+	}
+	// A wrapper can successfully answer the rewritten request with a
+	// replacement model. Only check the inner call on an error during exit.
+	if err != nil && exitRequested[M](ctx) && atomic.LoadUint32(in.dispatched) == 0 {
+		return
+	}
+	_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
+		st.Messages = in.messages
+		return nil
+	})
 }
 
 func (r *typedRetryModelWrapper[M]) Stream(ctx context.Context, input []M, opts ...model.Option) (
@@ -687,15 +800,8 @@ func (r *typedRetryModelWrapper[M]) Stream(ctx context.Context, input []M, opts 
 func (r *typedRetryModelWrapper[M]) streamLegacy(ctx context.Context, input []M, opts ...model.Option) (
 	*schema.StreamReader[M], error) {
 
-	isRetryAble := r.config.IsRetryAble
-	if isRetryAble == nil {
-		isRetryAble = defaultIsRetryAble
-	}
-	backoffFunc := r.config.BackoffFunc
-	if backoffFunc == nil {
-		backoffFunc = defaultBackoff
-	}
-
+	var attempts streamAttempts
+	defer attempts.finish(false)
 	defer func() {
 		_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
 			st.setRetryAttempt(0)
@@ -710,7 +816,7 @@ func (r *typedRetryModelWrapper[M]) streamLegacy(ctx context.Context, input []M,
 			return nil
 		})
 
-		stream, err := r.inner.Stream(ctx, input, opts...)
+		stream, err := r.inner.Stream(attempts.begin(ctx, legacyRetryKey), input, opts...)
 		if err != nil {
 			if _, ok := compose.ExtractInterruptInfo(err); ok {
 				return nil, err
@@ -718,13 +824,13 @@ func (r *typedRetryModelWrapper[M]) streamLegacy(ctx context.Context, input []M,
 			if errors.Is(err, ErrStreamCanceled) {
 				return nil, err
 			}
-			if !isRetryAble(ctx, err) {
+			if !r.canRetryLegacy(ctx, err) {
 				return nil, err
 			}
 			lastErr = err
 			if attempt < r.config.MaxRetries {
-				if err := r.contextAwareSleep(ctx, backoffFunc(ctx, attempt+1)); err != nil {
-					return nil, err
+				if retry, waitErr := r.waitForRetry(ctx, r.backoff(ctx, attempt+1), lastErr); !retry {
+					return nil, waitErr
 				}
 			}
 			continue
@@ -743,14 +849,15 @@ func (r *typedRetryModelWrapper[M]) streamLegacy(ctx context.Context, input []M,
 		if errors.Is(streamErr, ErrStreamCanceled) {
 			return nil, streamErr
 		}
-		if !isRetryAble(ctx, streamErr) {
+		if !r.canRetryLegacy(ctx, streamErr) {
 			return nil, streamErr
 		}
 
 		lastErr = streamErr
 		if attempt < r.config.MaxRetries {
-			if err := r.contextAwareSleep(ctx, backoffFunc(ctx, attempt+1)); err != nil {
-				return nil, err
+			attempts.finish(!exitRequested[M](ctx))
+			if retry, waitErr := r.waitForRetry(ctx, r.backoff(ctx, attempt+1), lastErr); !retry {
+				return nil, waitErr
 			}
 		}
 	}

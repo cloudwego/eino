@@ -1147,12 +1147,20 @@ func (tn *ToolsNode) buildTupleFromOpts(ctx context.Context, opt *toolsNodeOptio
 	return tuple, nil
 }
 
+// A callback may request an exit before the batch is dispatched.
+func (o *toolsNodeOptions) skipDispatch() bool {
+	return tool.GetImplSpecificOptions[core.ToolDispatch](nil, o.ToolOptions...).Skip
+}
+
 // Invoke calls the tools and collects the results of invokable tools.
 // it's parallel if there are multiple tool calls in the input message.
 func (tn *ToolsNode) Invoke(ctx context.Context, input *schema.Message,
 	opts ...ToolsNodeOption) ([]*schema.Message, error) {
 
 	opt := getToolsNodeOptions(opts...)
+	if opt.skipDispatch() {
+		return []*schema.Message{}, nil
+	}
 	tuple := tn.tuple
 	if opt.ToolList != nil || opt.ToolAliases != nil {
 		var err error
@@ -1255,6 +1263,9 @@ func (tn *ToolsNode) Stream(ctx context.Context, input *schema.Message,
 	opts ...ToolsNodeOption) (*schema.StreamReader[[]*schema.Message], error) {
 
 	opt := getToolsNodeOptions(opts...)
+	if opt.skipDispatch() {
+		return schema.StreamReaderFromArray([][]*schema.Message{{}}), nil
+	}
 	tuple := tn.tuple
 	if opt.ToolList != nil || opt.ToolAliases != nil {
 		var err error

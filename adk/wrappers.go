@@ -38,6 +38,21 @@ import (
 type typedGenerateEndpoint[M MessageType] func(ctx context.Context, input []M, opts ...model.Option) (M, error)
 type typedStreamEndpoint[M MessageType] func(ctx context.Context, input []M, opts ...model.Option) (*schema.StreamReader[M], error)
 
+// WrapModel can exit before a model has been called. Carry that decision
+// through the wrapper stack without constructing a fake model response.
+var errExitBeforeModel = errors.New("agent exited before model dispatch")
+
+// A middleware may wrap the exit signal. An error joined with another
+// failure must still be reported, so only follow single-error wrappers.
+func isExitBeforeModel(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == errExitBeforeModel {
+			return true
+		}
+	}
+	return false
+}
+
 type typedModelWrapperConfig[M MessageType] struct {
 	handlers       []TypedChatModelAgentMiddleware[M]
 	middlewares    []AgentMiddleware
@@ -440,6 +455,7 @@ func (m *typedEventSenderModel[M]) buildStreamConvertOptions(ctx context.Context
 	// meaning stream errors should be wrapped as WillRetryError so the flow layer
 	// skips them. On the final attempt it is false, so the error propagates normally.
 	failoverHasMore := getFailoverHasMoreAttempts(ctx)
+	failover, _ := ctx.Value(failoverKey).(*streamAttempt)
 
 	if retryWrapper == nil && !(hasFailover && failoverHasMore) {
 		return opts
@@ -457,7 +473,7 @@ func (m *typedEventSenderModel[M]) buildStreamConvertOptions(ctx context.Context
 		// failover still has more attempts remaining. Wrap it as WillRetryError so
 		// the flow layer skips this event from the failed attempt.
 		if hasFailover && failoverHasMore {
-			if errors.Is(err, ErrStreamCanceled) {
+			if errors.Is(err, ErrStreamCanceled) || (failover != nil && !failover.willRetry()) {
 				return err
 			}
 			return &WillRetryError{ErrStr: err.Error(), err: err}
@@ -1025,6 +1041,7 @@ func (w *typedStateModelWrapper[M]) wrapGenerateEndpoint(endpoint typedGenerateE
 	{
 		realInner := endpoint
 		endpoint = func(ctx context.Context, input []M, opts ...model.Option) (M, error) {
+			markRetryDispatch[M](ctx)
 			result, err := realInner(ctx, input, opts...)
 			if err != nil {
 				return result, err
@@ -1054,6 +1071,10 @@ func (w *typedStateModelWrapper[M]) wrapGenerateEndpoint(endpoint typedGenerateE
 			if err != nil {
 				var zero M
 				return zero, err
+			}
+			if exitRequested[M](ctx) {
+				var zero M
+				return zero, errExitBeforeModel
 			}
 			return wrappedModel.Generate(ctx, input, opts...)
 		}
@@ -1107,6 +1128,7 @@ func (w *typedStateModelWrapper[M]) wrapStreamEndpoint(endpoint typedStreamEndpo
 	{
 		realInner := endpoint
 		endpoint = func(ctx context.Context, input []M, opts ...model.Option) (*schema.StreamReader[M], error) {
+			markRetryDispatch[M](ctx)
 			reader, err := realInner(ctx, input, opts...)
 			if err != nil {
 				return nil, err
@@ -1141,6 +1163,9 @@ func (w *typedStateModelWrapper[M]) wrapStreamEndpoint(endpoint typedStreamEndpo
 			wrappedModel, err := handler.WrapModel(ctx, &typedEndpointModel[M]{stream: innerEndpoint}, mc)
 			if err != nil {
 				return nil, err
+			}
+			if exitRequested[M](ctx) {
+				return nil, errExitBeforeModel
 			}
 			return wrappedModel.Stream(ctx, input, opts...)
 		}
@@ -1185,7 +1210,10 @@ func (w *typedStateModelWrapper[M]) wrapStreamEndpoint(endpoint typedStreamEndpo
 	return endpoint
 }
 
-func (w *typedStateModelWrapper[M]) Generate(ctx context.Context, _ []M, opts ...model.Option) (M, error) {
+// Model hooks can make requests of their own (for example, summarization).
+// Stop before the next hook on Exit, retaining edits made by completed hooks.
+func (w *typedStateModelWrapper[M]) beforeModel(ctx context.Context, opts []model.Option) (
+	context.Context, *TypedChatModelAgentState[M], *TypedModelContext[M], error) {
 	var (
 		stateMessages          []M
 		stateToolInfos         []*schema.ToolInfo
@@ -1218,10 +1246,12 @@ func (w *typedStateModelWrapper[M]) Generate(ctx context.Context, _ []M, opts ..
 
 	if msgState, ok := any(state).(*ChatModelAgentState); ok {
 		for _, m := range w.middlewares {
+			if exitRequested[M](ctx) {
+				break
+			}
 			if m.BeforeChatModel != nil {
 				if err := m.BeforeChatModel(ctx, msgState); err != nil {
-					var zero M
-					return zero, err
+					return ctx, nil, nil, err
 				}
 			}
 		}
@@ -1231,11 +1261,13 @@ func (w *typedStateModelWrapper[M]) Generate(ctx context.Context, _ []M, opts ..
 	commonOpts := model.GetCommonOptions(baseOpts, opts...)
 	mc := &TypedModelContext[M]{Tools: commonOpts.Tools, ModelRetryConfig: w.modelRetryConfig, cancelContext: w.cancelContext}
 	for _, handler := range w.handlers {
+		if exitRequested[M](ctx) {
+			break
+		}
 		var err error
 		ctx, state, err = handler.BeforeModelRewriteState(ctx, state, mc)
 		if err != nil {
-			var zero M
-			return zero, err
+			return ctx, nil, nil, err
 		}
 	}
 
@@ -1246,6 +1278,19 @@ func (w *typedStateModelWrapper[M]) Generate(ctx context.Context, _ []M, opts ..
 		st.DeferredToolInfos = state.DeferredToolInfos
 		return nil
 	})
+	return ctx, state, mc, nil
+}
+
+func (w *typedStateModelWrapper[M]) Generate(ctx context.Context, _ []M, opts ...model.Option) (M, error) {
+	ctx, state, mc, err := w.beforeModel(ctx, opts)
+	if err != nil {
+		var zero M
+		return zero, err
+	}
+	if exitRequested[M](ctx) {
+		var zero M
+		return zero, nil
+	}
 
 	// Derive model options from state. Append after caller opts so state takes precedence
 	// (model.GetCommonOptions applies left-to-right, last wins).
@@ -1259,13 +1304,17 @@ func (w *typedStateModelWrapper[M]) Generate(ctx context.Context, _ []M, opts ..
 
 	wrappedEndpoint := w.wrapGenerateEndpoint(w.inner.Generate)
 	result, err := wrappedEndpoint(ctx, state.Messages, derivedOpts...)
+	if isExitBeforeModel(err) {
+		var zero M
+		return zero, nil
+	}
 	if err != nil {
 		var zero M
 		return zero, err
 	}
 
 	// Re-read State.Messages after Generate completes: when ShouldRetry uses
-	// PersistModifiedInputMessages, applyDecisionForRetry writes modified messages to State.
+	// PersistModifiedInputMessages, the retry wrapper writes the new input to State.
 	// We must pick up those changes before appending the model result.
 	if w.modelRetryConfig != nil && w.modelRetryConfig.ShouldRetry != nil {
 		_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
@@ -1311,64 +1360,14 @@ func (w *typedStateModelWrapper[M]) Generate(ctx context.Context, _ []M, opts ..
 }
 
 func (w *typedStateModelWrapper[M]) Stream(ctx context.Context, _ []M, opts ...model.Option) (*schema.StreamReader[M], error) {
-	var (
-		stateMessages          []M
-		stateToolInfos         []*schema.ToolInfo
-		stateDeferredToolInfos []*schema.ToolInfo
-	)
-	_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
-		stateMessages = st.Messages
-		stateToolInfos = st.ToolInfos
-		stateDeferredToolInfos = st.DeferredToolInfos
-		return nil
-	})
-
-	// Backfill: old checkpoints or fresh starts have nil ToolInfos.
-	// Use compose-level tools from opts (which always reflects the latest bc.toolInfos)
-	// rather than w.toolInfos (which may be stale if the graph was reused).
-	if stateToolInfos == nil {
-		composeLevelOpts := model.GetCommonOptions(&model.Options{}, opts...)
-		if composeLevelOpts.Tools != nil {
-			stateToolInfos = composeLevelOpts.Tools
-		} else {
-			stateToolInfos = w.toolInfos
-		}
+	ctx, state, mc, err := w.beforeModel(ctx, opts)
+	if err != nil {
+		return nil, err
 	}
-
-	state := &TypedChatModelAgentState[M]{
-		Messages:          stateMessages,
-		ToolInfos:         stateToolInfos,
-		DeferredToolInfos: stateDeferredToolInfos,
+	if exitRequested[M](ctx) {
+		var zero M
+		return schema.StreamReaderFromArray([]M{zero}), nil
 	}
-
-	if msgState, ok := any(state).(*ChatModelAgentState); ok {
-		for _, m := range w.middlewares {
-			if m.BeforeChatModel != nil {
-				if err := m.BeforeChatModel(ctx, msgState); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
-
-	baseOpts := &model.Options{Tools: w.toolInfos}
-	commonOpts := model.GetCommonOptions(baseOpts, opts...)
-	mc := &TypedModelContext[M]{Tools: commonOpts.Tools, ModelRetryConfig: w.modelRetryConfig, cancelContext: w.cancelContext}
-	for _, handler := range w.handlers {
-		var err error
-		ctx, state, err = handler.BeforeModelRewriteState(ctx, state, mc)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// Persist state (including tool infos) after BeforeModelRewriteState.
-	_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
-		st.Messages = state.Messages
-		st.ToolInfos = state.ToolInfos
-		st.DeferredToolInfos = state.DeferredToolInfos
-		return nil
-	})
 
 	// Derive model options from state. Append after caller opts so state takes precedence
 	// (model.GetCommonOptions applies left-to-right, last wins).
@@ -1382,6 +1381,10 @@ func (w *typedStateModelWrapper[M]) Stream(ctx context.Context, _ []M, opts ...m
 
 	wrappedEndpoint := w.wrapStreamEndpoint(w.inner.Stream)
 	stream, err := wrappedEndpoint(ctx, state.Messages, derivedOpts...)
+	if isExitBeforeModel(err) {
+		var zero M
+		return schema.StreamReaderFromArray([]M{zero}), nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1434,19 +1437,57 @@ func (w *typedStateModelWrapper[M]) Stream(ctx context.Context, _ []M, opts ...m
 type typedEndpointModel[M MessageType] struct {
 	generate typedGenerateEndpoint[M]
 	stream   typedStreamEndpoint[M]
+
+	mu         sync.Mutex
+	lastStream *schema.StreamReader[M]
+	lastErr    error
+}
+
+// A WrapModel handler can call its inner model more than once. If Exit
+// prevents a retry, keep the previous failure, including a read error.
+func (m *typedEndpointModel[M]) attemptResult(stream *schema.StreamReader[M], err error) error {
+	stopped := isExitBeforeModel(err)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if stopped && m.lastErr != nil {
+		return m.lastErr
+	}
+	m.lastStream = stream
+	m.lastErr = err
+	return err
 }
 
 func (m *typedEndpointModel[M]) Generate(ctx context.Context, input []M, opts ...model.Option) (M, error) {
-	if m.generate != nil {
-		return m.generate(ctx, input, opts...)
-	}
 	var zero M
-	return zero, errors.New("generate endpoint not set")
+	if m.generate == nil {
+		return zero, errors.New("generate endpoint not set")
+	}
+	if exitRequested[M](ctx) {
+		return zero, m.attemptResult(nil, errExitBeforeModel)
+	}
+	result, err := m.generate(ctx, input, opts...)
+	return result, m.attemptResult(nil, err)
 }
 
 func (m *typedEndpointModel[M]) Stream(ctx context.Context, input []M, opts ...model.Option) (*schema.StreamReader[M], error) {
-	if m.stream != nil {
-		return m.stream(ctx, input, opts...)
+	if m.stream == nil {
+		return nil, errors.New("stream endpoint not set")
 	}
-	return nil, errors.New("stream endpoint not set")
+	if exitRequested[M](ctx) {
+		return nil, m.attemptResult(nil, errExitBeforeModel)
+	}
+	stream, err := m.stream(ctx, input, opts...)
+	if err = m.attemptResult(stream, err); err != nil || stream == nil {
+		return stream, err
+	}
+	return schema.StreamReaderWithConvert(stream, func(msg M) (M, error) {
+		return msg, nil
+	}, schema.WithErrWrapper(func(err error) error {
+		m.mu.Lock()
+		if m.lastStream == stream {
+			m.lastErr = err
+		}
+		m.mu.Unlock()
+		return err
+	})), nil
 }
