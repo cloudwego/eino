@@ -185,6 +185,7 @@ func TestAspectInject(t *testing.T) {
 }
 
 func TestGlobalCallbacksRepeated(t *testing.T) {
+	isolateGlobalHandlers(t)
 	times := 0
 	testHandler := NewHandlerBuilder().OnStartFn(func(ctx context.Context, info *callbacks.RunInfo, input callbacks.CallbackInput) context.Context {
 		times++
@@ -201,6 +202,7 @@ func TestGlobalCallbacksRepeated(t *testing.T) {
 }
 
 func TestEnsureRunInfo(t *testing.T) {
+	isolateGlobalHandlers(t)
 	ctx := context.Background()
 
 	var name, typ, comp string
@@ -231,7 +233,6 @@ func TestEnsureRunInfo(t *testing.T) {
 	OnStart(ctx3, 0)
 	assert.Equal(t, "type3", typ)
 	assert.Equal(t, "component3", comp)
-	callbacks.GlobalHandlers = []Handler{}
 }
 
 func TestNesting(t *testing.T) {
@@ -260,7 +261,7 @@ func TestNesting(t *testing.T) {
 }
 
 func TestReuseHandlersOnEmptyCtx(t *testing.T) {
-	callbacks.GlobalHandlers = []Handler{}
+	isolateGlobalHandlers(t)
 	cb := &myCallback{t: t}
 	AppendGlobalHandlers(cb)
 	ctx := ReuseHandlers(context.Background(), &RunInfo{Name: "test"})
@@ -269,7 +270,7 @@ func TestReuseHandlersOnEmptyCtx(t *testing.T) {
 }
 
 func TestAppendHandlersTwiceOnSameCtx(t *testing.T) {
-	callbacks.GlobalHandlers = []Handler{}
+	isolateGlobalHandlers(t)
 	cb := &myCallback{t: t}
 	cb1 := &myCallback{t: t}
 	cb2 := &myCallback{t: t}
