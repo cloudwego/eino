@@ -386,6 +386,17 @@ func genReactState(config *reactConfig) func(ctx context.Context) *State {
 	}
 }
 
+func runAfterToolCallsHook[M MessageType](ctx context.Context, results []M) ([]M, error) {
+	// A manual exit before dispatch skips the batch, including its hook.
+	execCtx := getTypedChatModelAgentExecCtx[M](ctx)
+	if len(results) > 0 && execCtx != nil && execCtx.afterToolCallsHook != nil {
+		if err := execCtx.afterToolCallsHook(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
+}
+
 func newReact(ctx context.Context, config *reactConfig) (reactGraph, error) {
 	const (
 		initNode_                      = "Init"
@@ -495,21 +506,15 @@ func newReact(ctx context.Context, config *reactConfig) (reactGraph, error) {
 			return nil
 		})
 
-		execCtx := getTypedChatModelAgentExecCtx[Message](ctx)
-		if execCtx != nil && execCtx.afterToolCallsHook != nil {
-			if err := execCtx.afterToolCallsHook(ctx); err != nil {
-				return nil, err
-			}
-		}
-
-		return toolResults, nil
+		return runAfterToolCallsHook(ctx, toolResults)
 	}
 	_ = g.AddLambdaNode(afterToolCallsNode_, compose.InvokableLambda(afterToolCalls),
 		compose.WithNodeName(afterToolCallsNode_))
 
 	// AfterToolCallsCancelCheck: CancelAfterToolCalls safe-point, separated from toolPostHandle.
 	afterToolCallsCancelCheck := func(ctx context.Context, toolResults []Message) ([]Message, error) {
-		if cancelCtx != nil && cancelCtx.shouldCancel() {
+		// A skipped batch is not a completed tool checkpoint.
+		if len(toolResults) > 0 && cancelCtx.shouldCancel() {
 			if cancelCtx.getMode()&CancelAfterToolCalls != 0 {
 				return nil, compose.Interrupt(ctx, "CancelAfterToolCalls")
 			}
@@ -533,6 +538,9 @@ func newReact(ctx context.Context, config *reactConfig) (reactGraph, error) {
 
 	toolCallCheck := func(ctx context.Context, sMsg MessageStream) (string, error) {
 		defer sMsg.Close()
+		if exitRequested[Message](ctx) && !cancelCtx.shouldCancel() {
+			return terminalNode, nil
+		}
 		for {
 			chunk, err_ := sMsg.Recv()
 			if err_ != nil {
@@ -543,7 +551,7 @@ func newReact(ctx context.Context, config *reactConfig) (reactGraph, error) {
 				return "", err_
 			}
 
-			if len(chunk.ToolCalls) > 0 {
+			if chunk != nil && len(chunk.ToolCalls) > 0 {
 				return cancelCheckNode_, nil
 			}
 		}
@@ -556,11 +564,12 @@ func newReact(ctx context.Context, config *reactConfig) (reactGraph, error) {
 	_ = g.AddEdge(afterToolCallsNode_, afterToolCallsCancelCheckNode_)
 
 	{ // Always install the branch so tools can request direct return at runtime.
-		const (
-			toolNodeToEndConverter = "ToolNodeToEndConverter"
-		)
+		const toolNodeToEndConverter = "ToolNodeToEndConverter"
 
 		cvt := func(ctx context.Context, toolResults []Message) (Message, error) {
+			if exitRequested[Message](ctx) {
+				return nil, nil
+			}
 			id, _ := getReturnDirectlyToolCallID(ctx)
 
 			for _, msg := range toolResults {
@@ -579,7 +588,7 @@ func newReact(ctx context.Context, config *reactConfig) (reactGraph, error) {
 		checkReturnDirect := func(ctx context.Context, toolResults []Message) (string, error) {
 			_, ok := getReturnDirectlyToolCallID(ctx)
 
-			if ok {
+			if ok || exitRequested[Message](ctx) {
 				return toolNodeToEndConverter, nil
 			}
 
@@ -741,20 +750,13 @@ func newAgenticReact(ctx context.Context, config *agenticReactConfig) (agenticRe
 			return nil
 		})
 
-		execCtx := getTypedChatModelAgentExecCtx[*schema.AgenticMessage](ctx)
-		if execCtx != nil && execCtx.afterToolCallsHook != nil {
-			if err := execCtx.afterToolCallsHook(ctx); err != nil {
-				return nil, err
-			}
-		}
-
-		return toolResults, nil
+		return runAfterToolCallsHook(ctx, toolResults)
 	}
 	_ = g.AddLambdaNode(afterToolCallsNode_, compose.InvokableLambda(afterToolCalls),
 		compose.WithNodeName(afterToolCallsNode_))
 
 	afterToolCallsCancelCheck := func(ctx context.Context, toolResults []*schema.AgenticMessage) ([]*schema.AgenticMessage, error) {
-		if cancelCtx != nil && cancelCtx.shouldCancel() {
+		if len(toolResults) > 0 && cancelCtx.shouldCancel() {
 			if cancelCtx.getMode()&CancelAfterToolCalls != 0 {
 				return nil, compose.Interrupt(ctx, "CancelAfterToolCalls")
 			}
@@ -778,6 +780,9 @@ func newAgenticReact(ctx context.Context, config *agenticReactConfig) (agenticRe
 
 	toolCallCheck := func(ctx context.Context, sMsg *schema.StreamReader[*schema.AgenticMessage]) (string, error) {
 		defer sMsg.Close()
+		if exitRequested[*schema.AgenticMessage](ctx) && !cancelCtx.shouldCancel() {
+			return terminalNode, nil
+		}
 		for {
 			chunk, err_ := sMsg.Recv()
 			if err_ != nil {
@@ -786,7 +791,7 @@ func newAgenticReact(ctx context.Context, config *agenticReactConfig) (agenticRe
 				}
 				return "", err_
 			}
-			if agenticMessageHasToolCalls(chunk) {
+			if chunk != nil && agenticMessageHasToolCalls(chunk) {
 				return cancelCheckNode_, nil
 			}
 		}
@@ -799,11 +804,12 @@ func newAgenticReact(ctx context.Context, config *agenticReactConfig) (agenticRe
 	_ = g.AddEdge(afterToolCallsNode_, afterToolCallsCancelCheckNode_)
 
 	{ // Always install the branch so tools can request direct return at runtime.
-		const (
-			toolNodeToEndConverter = "ToolNodeToEndConverter"
-		)
+		const toolNodeToEndConverter = "ToolNodeToEndConverter"
 
 		cvt := func(ctx context.Context, toolResults []*schema.AgenticMessage) (*schema.AgenticMessage, error) {
+			if exitRequested[*schema.AgenticMessage](ctx) {
+				return nil, nil
+			}
 			id, _ := getAgenticReturnDirectlyToolCallID(ctx)
 			for _, msg := range toolResults {
 				if msg == nil {
@@ -823,7 +829,7 @@ func newAgenticReact(ctx context.Context, config *agenticReactConfig) (agenticRe
 
 		checkReturnDirect := func(ctx context.Context, toolResults []*schema.AgenticMessage) (string, error) {
 			_, ok := getAgenticReturnDirectlyToolCallID(ctx)
-			if ok {
+			if ok || exitRequested[*schema.AgenticMessage](ctx) {
 				return toolNodeToEndConverter, nil
 			}
 			return chatModel_, nil

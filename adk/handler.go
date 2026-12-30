@@ -142,8 +142,7 @@ type TypedChatModelAgentMiddleware[M MessageType] interface {
 	BeforeAgent(ctx context.Context, runCtx *ChatModelAgentContext) (context.Context, *ChatModelAgentContext, error)
 
 	// AfterAgent is called after the agent run reaches a successful terminal state.
-	// Successful terminal states are: final answer (model response with no tool calls),
-	// and return-directly tool result.
+	// These include a final answer, a return-directly tool result and a manual Exit.
 	//
 	// AfterAgent is NOT called when the agent terminates with an error (e.g.,
 	// ErrExceedMaxIterations, context cancellation, model errors).
@@ -399,12 +398,19 @@ func DeleteRunLocalValue(ctx context.Context, key string) error {
 // This allows TypedChatModelAgentMiddleware implementations to emit custom events that will be
 // received by the caller iterating over the agent's event stream.
 //
-// Note: TypedSendEvent is a pure transport — it does NOT auto-assign message IDs.
+// An event with Action.Exit set ends the current agent run at the next model
+// or tool batch boundary. Work already in progress can finish and errors still
+// propagate. An exit supersedes a sibling tool's request to rerun the batch
+// unless a pending cancellation preserves the interrupted batch for resume.
+// AfterAgent still runs on success. The first manual exit is the final output event,
+// so later model and tool results do not overwrite it or the session OutputKey.
+//
+// TypedSendEvent does NOT auto-assign message IDs.
 // Framework-created messages (model output, tool results) receive IDs automatically
 // via internal wrapper layers. If your middleware constructs its own messages, call
 // EnsureMessageID before sending to assign an ID.
 //
-// This function can only be called from within a TypedChatModelAgentMiddleware during agent execution.
+// Use this function from middleware or callbacks during agent execution.
 // Returns an error if called outside of an agent execution context.
 func TypedSendEvent[M MessageType](ctx context.Context, event *TypedAgentEvent[M]) error {
 	execCtx := getTypedChatModelAgentExecCtx[M](ctx)
@@ -412,7 +418,7 @@ func TypedSendEvent[M MessageType](ctx context.Context, event *TypedAgentEvent[M
 		return fmt.Errorf("TypedSendEvent failed: must be called within a ChatModelAgent Run() or Resume() execution context")
 	}
 
-	execCtx.send(event)
+	execCtx.emit(event, event != nil && event.Action != nil && event.Action.Exit)
 	return nil
 }
 
@@ -420,7 +426,7 @@ func TypedSendEvent[M MessageType](ctx context.Context, event *TypedAgentEvent[M
 // This allows ChatModelAgentMiddleware implementations to emit custom events that will be
 // received by the caller iterating over the agent's event stream.
 //
-// This function can only be called from within a ChatModelAgentMiddleware during agent execution.
+// See TypedSendEvent for the effect of sending an event with Action.Exit set.
 // Returns an error if called outside of an agent execution context.
 func SendEvent(ctx context.Context, event *AgentEvent) error {
 	return TypedSendEvent(ctx, event)

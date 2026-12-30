@@ -240,7 +240,12 @@ func (at *typedAgentTool[M]) InvokableRun(ctx context.Context, argumentsInJSON s
 					event.RunPath = rp
 				}
 				tmp := copyTypedAgentEvent(event)
-				gen.Send(event)
+				// A sibling tool may already have requested an exit in the parent.
+				if parent := getTypedChatModelAgentExecCtx[M](ctx); parent != nil && parent.generator == gen {
+					parent.send(event)
+				} else {
+					gen.Send(event)
+				}
 				event = tmp
 			}
 		}

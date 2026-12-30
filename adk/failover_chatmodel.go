@@ -193,7 +193,7 @@ func newFailoverModelWrapper[M MessageType](inner model.BaseModel[M], config *Mo
 }
 
 func (f *failoverModelWrapper[M]) needFailover(ctx context.Context, outputMessage M, outputErr error) bool {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || exitRequested[M](ctx) {
 		return false
 	}
 
@@ -208,13 +208,16 @@ func (f *failoverModelWrapper[M]) needFailover(ctx context.Context, outputMessag
 	}
 
 	// ShouldFailover is validated at agent construction; nil here indicates a programmer error.
-	return f.config.ShouldFailover(ctx, outputMessage, outputErr)
+	return f.config.ShouldFailover(ctx, outputMessage, outputErr) && !exitRequested[M](ctx)
 }
 
 func (f *failoverModelWrapper[M]) getFailoverModel(ctx context.Context, failoverCtx *FailoverContext[M]) (model.BaseModel[M], []M, error) {
 	currentModel, msgs, err := f.config.GetFailoverModel(ctx, failoverCtx)
 	if err != nil {
 		return nil, nil, err
+	}
+	if exitRequested[M](ctx) && failoverCtx.LastErr != nil {
+		return nil, nil, failoverCtx.LastErr
 	}
 	if currentModel == nil {
 		return nil, nil, nil
@@ -307,6 +310,8 @@ func (f *failoverModelWrapper[M]) Generate(ctx context.Context, input []M, opts 
 
 func (f *failoverModelWrapper[M]) Stream(ctx context.Context, input []M, opts ...model.Option) (
 	*schema.StreamReader[M], error) {
+	var attempts streamAttempts
+	defer attempts.finish(false)
 	// Defensive: GetFailoverModel is validated non-nil at agent construction.
 	if f.config.GetFailoverModel == nil {
 		return f.inner.Stream(ctx, input, opts...)
@@ -323,7 +328,7 @@ func (f *failoverModelWrapper[M]) Stream(ctx context.Context, input []M, opts ..
 
 		modelCtx := typedSetFailoverCurrentModel(ctx, lastSuccess)
 		modelCtx = withFailoverHasMoreAttempts(modelCtx, f.config.MaxRetries > 0)
-		stream, err := f.inner.Stream(modelCtx, input, opts...)
+		stream, err := f.inner.Stream(attempts.begin(modelCtx, failoverKey), input, opts...)
 		if err != nil {
 			lastErr = err
 			var zero M
@@ -378,7 +383,7 @@ func (f *failoverModelWrapper[M]) Stream(ctx context.Context, input []M, opts ..
 
 		modelCtx := typedSetFailoverCurrentModel(ctx, currentModel)
 		modelCtx = withFailoverHasMoreAttempts(modelCtx, attempt < f.config.MaxRetries)
-		stream, err := f.inner.Stream(modelCtx, currentInput, opts...)
+		stream, err := f.inner.Stream(attempts.begin(modelCtx, failoverKey), currentInput, opts...)
 		if err != nil {
 			lastErr = err
 			var zero M
