@@ -1414,6 +1414,235 @@ func TestPreHandlerInterrupt(t *testing.T) {
 	assert.Equal(t, "1", result)
 }
 
+func TestSubGraphPreHandlerInterrupt(t *testing.T) {
+	ctx := context.Background()
+	var preInputs, childInputs []string
+	child := NewWorkflow[string, string]()
+	child.AddLambdaNode("echo", InvokableLambda(func(_ context.Context, in string) (string, error) {
+		childInputs = append(childInputs, in)
+		return in, nil
+	})).AddInput(START)
+	child.End().AddInput("echo")
+
+	parent := NewWorkflow[string, string](WithGenLocalState(func(context.Context) int { return 0 }))
+	parent.AddGraphNode("child", child, WithStatePreHandler(func(ctx context.Context, in string, _ int) (string, error) {
+		preInputs = append(preInputs, in)
+		if resumed, _, _ := GetResumeContext[string](ctx); resumed {
+			_, _, saved := GetInterruptState[string](ctx)
+			return "approved:" + saved, nil
+		}
+		return "", StatefulInterrupt(ctx, "approve", in)
+	})).AddInput(START)
+	parent.End().AddInput("child")
+
+	r, err := parent.Compile(ctx, WithCheckPointStore(newInMemoryStore()))
+	require.NoError(t, err)
+	externalCtx, _ := WithGraphInterrupt(ctx)
+	for _, tc := range []struct {
+		name        string
+		ctx         context.Context
+		resumeInput string
+	}{
+		{"internal", ctx, ""},
+		{"with graph interrupt", externalCtx, "hello"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			preInputs, childInputs = nil, nil
+			cp := WithCheckPointID(tc.name)
+			_, err := r.Invoke(tc.ctx, "hello", cp)
+			info, ok := ExtractInterruptInfo(err)
+			require.True(t, ok, "expected approval interrupt, got %v", err)
+			require.Empty(t, childInputs)
+			require.Empty(t, info.SubGraphs)
+			require.Equal(t, []string{"child"}, info.RerunNodes)
+			require.Len(t, info.InterruptContexts, 1)
+			require.Equal(t, "approve", info.InterruptContexts[0].Info)
+
+			out, err := r.Invoke(Resume(ctx, info.InterruptContexts[0].ID), "", cp)
+			require.NoError(t, err)
+			require.Equal(t, "approved:hello", out)
+			require.Equal(t, []string{"hello", tc.resumeInput}, preInputs)
+			require.Equal(t, []string{"approved:hello"}, childInputs)
+		})
+	}
+}
+
+func TestNestedSubGraphPreHandlerInterrupt(t *testing.T) {
+	ctx := AppendAddressSegment(context.Background(), AddressSegmentNode, "owner")
+	leaf := NewWorkflow[string, string]()
+	leaf.AddPassthroughNode("echo").AddInput(START)
+	leaf.End().AddInput("echo")
+
+	middle := NewWorkflow[string, string](WithGenLocalState(func(context.Context) int { return 0 }))
+	middle.AddGraphNode("nested", leaf, WithStatePreHandler(func(ctx context.Context, _ string, _ int) (string, error) {
+		if resumed, _, answer := GetResumeContext[string](ctx); resumed {
+			return answer, nil
+		}
+		return "", Interrupt(ctx, "approve")
+	})).AddInput(START)
+	middle.End().AddInput("nested")
+
+	var outerInputs []string
+	parent := NewWorkflow[string, string](WithGenLocalState(func(context.Context) int { return 0 }))
+	parent.AddGraphNode("nested", middle, WithStatePreHandler(func(_ context.Context, in string, _ int) (string, error) {
+		outerInputs = append(outerInputs, in)
+		return in, nil
+	})).AddInput(START)
+	parent.End().AddInput("nested")
+
+	r, err := parent.Compile(ctx, WithCheckPointStore(newInMemoryStore()), WithSerializer(&checkpointGobSerializer{}))
+	require.NoError(t, err)
+	cp := WithCheckPointID("nested")
+	_, err = r.Stream(ctx, "hello", cp)
+	info, ok := ExtractInterruptInfo(err)
+	require.True(t, ok, "expected approval interrupt, got %v", err)
+	require.Len(t, info.InterruptContexts, 1)
+	require.Contains(t, info.SubGraphs, "nested")
+	require.Equal(t, []string{"nested"}, info.SubGraphs["nested"].RerunNodes)
+
+	// A same-named node under a different parent cannot use this interrupt.
+	id := info.InterruptContexts[0].ID
+	other := AppendAddressSegment(context.Background(), AddressSegmentNode, "other")
+	_, err = r.Stream(ResumeWithData(other, id, "approved"), "", cp)
+	require.ErrorContains(t, err, `invalid checkpoint: subgraph node "nested"`)
+
+	stream, err := r.Stream(ResumeWithData(ctx, id, "approved"), "", cp)
+	require.NoError(t, err)
+	defer stream.Close()
+	out, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, "approved", out)
+	require.Equal(t, []string{"hello"}, outerInputs)
+}
+
+func TestSubGraphPreHandlerRejectsEarlierIteration(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fanOut     bool
+		descendant bool
+		persist    bool
+		wantErr    string
+	}{
+		{name: "forwarded error", wantErr: "without a nested checkpoint or persisted input"},
+		{name: "two interruptions at the same address", fanOut: true, wantErr: "has conflicting interrupts at"},
+		{name: "conflict with persisted input", fanOut: true, persist: true, wantErr: "has conflicting interrupts in stream"},
+		{name: "interruption below the same address", fanOut: true, descendant: true, wantErr: "has conflicting interrupts at"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.persist {
+				ctx, _ = WithGraphInterrupt(ctx)
+			}
+			child := NewWorkflow[string, string]()
+			child.AddPassthroughNode("echo").AddInput(START)
+			child.End().AddInput("echo")
+
+			middle := NewGraph[string, string](WithGenLocalState(func(context.Context) int { return 0 }))
+			require.NoError(t, middle.AddGraphNode("child", child,
+				WithStreamStatePreHandler(func(ctx context.Context, in *schema.StreamReader[string], _ int) (*schema.StreamReader[string], error) {
+					defer in.Close()
+					value, err := in.Recv()
+					if err != nil {
+						return nil, err
+					}
+					if value == "again" && tc.fanOut {
+						return nil, StatefulInterrupt(ctx, "before", value)
+					}
+					if _, err = in.Recv(); err != io.EOF {
+						return nil, err
+					}
+					return schema.StreamReaderFromArray([]string{value}), nil
+				}),
+				WithStreamStatePostHandler(func(ctx context.Context, in *schema.StreamReader[string], _ int) (*schema.StreamReader[string], error) {
+					defer in.Close()
+					if tc.descendant {
+						ctx = AppendAddressSegment(ctx, AddressSegmentTool, "tool")
+					}
+					reader, writer := schema.Pipe[string](2)
+					writer.Send("again", nil)
+					writer.Send("", StatefulInterrupt(ctx, "after", "done"))
+					writer.Close()
+					return reader, nil
+				})))
+			require.NoError(t, middle.AddEdge(START, "child"))
+			require.NoError(t, middle.AddEdge("child", END))
+
+			// The next pre-handler or a parallel observer reads the previous
+			// iteration's late interrupt. Only the parent sees both branches.
+			parent := NewGraph[string, string]()
+			require.NoError(t, parent.AddGraphNode("loop", middle))
+			require.NoError(t, parent.AddLambdaNode("observer", CollectableLambda(func(_ context.Context, in *schema.StreamReader[string]) (string, error) {
+				defer in.Close()
+				if _, err := in.Recv(); err != nil {
+					return "", err
+				}
+				return in.Recv()
+			})))
+			require.NoError(t, parent.AddEdge(START, "loop"))
+			require.NoError(t, parent.AddBranch("loop", NewStreamGraphMultiBranch(func(_ context.Context, in *schema.StreamReader[string]) (map[string]bool, error) {
+				defer in.Close()
+				if _, err := in.Recv(); err != nil {
+					return nil, err
+				}
+				return map[string]bool{"loop": true, "observer": tc.fanOut}, nil
+			}, map[string]bool{"loop": true, "observer": true})))
+			require.NoError(t, parent.AddEdge("observer", END))
+
+			store := newInMemoryStore()
+			r, err := parent.Compile(ctx, WithCheckPointStore(store))
+			require.NoError(t, err)
+			_, err = r.Stream(ctx, "start", WithCheckPointID("loop"))
+			require.ErrorContains(t, err, `invalid checkpoint: subgraph node "child"`)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Empty(t, store.m)
+		})
+	}
+}
+
+func TestSubGraphPreHandlerRejectsLateCompositeInterrupt(t *testing.T) {
+	ctx := context.Background()
+	child := AppendAddressSegment(ctx, AddressSegmentNode, "child")
+	var current *core.InterruptSignal
+	require.ErrorAs(t, Interrupt(child, "before"), &current)
+	addrs, states := core.SignalToPersistenceMaps(current)
+	cp := &checkpoint{
+		PreHandlerInterrupts: map[string]string{"child": current.ID},
+		InterruptID2Addr:     addrs,
+		InterruptID2State:    states,
+	}
+
+	// The outer signal has a different address. Only its child conflicts.
+	late := CompositeInterrupt(ctx, "wrapper", nil, Interrupt(child, "after"))
+	var signal *core.InterruptSignal
+	require.ErrorAs(t, late, &signal)
+	for _, err := range []error{late, &subGraphInterruptError{signal: signal}} {
+		require.ErrorContains(t, cp.streamConversionError(err), "has conflicting interrupts in stream")
+	}
+	other := AppendAddressSegment(ctx, AddressSegmentNode, "sibling")
+	unrelated := CompositeInterrupt(ctx, "wrapper", nil, Interrupt(other, "elsewhere"))
+	require.ErrorIs(t, cp.streamConversionError(unrelated), unrelated)
+}
+
+func TestSubGraphPostHandlerCannotRestartChild(t *testing.T) {
+	ctx := context.Background()
+	child := NewWorkflow[string, string]()
+	child.AddPassthroughNode("echo").AddInput(START)
+	child.End().AddInput("echo")
+
+	parent := NewWorkflow[string, string](WithGenLocalState(func(context.Context) int { return 0 }))
+	parent.AddGraphNode("child", child, WithStatePreHandler(func(_ context.Context, in string, _ int) (string, error) {
+		return in, nil
+	}), WithStatePostHandler(func(ctx context.Context, out string, _ int) (string, error) {
+		return "", StatefulInterrupt(ctx, "after child", out)
+	})).AddInput(START)
+	parent.End().AddInput("child")
+
+	r, err := parent.Compile(ctx, WithCheckPointStore(newInMemoryStore()))
+	require.NoError(t, err)
+	_, err = r.Invoke(ctx, "hello", WithCheckPointID("request"))
+	require.ErrorContains(t, err, `invalid checkpoint: subgraph node "child"`)
+}
+
 func TestCancelInterrupt(t *testing.T) {
 	g := NewGraph[string, string]()
 	_ = g.AddLambdaNode("1", InvokableLambda(func(ctx context.Context, input string) (output string, err error) {

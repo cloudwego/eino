@@ -264,6 +264,7 @@ type task struct {
 	option                  []any
 	err                     error
 	skipPreHandler          bool
+	preHandlerInterruptID   string
 	syntheticRerunInput     bool
 	subGraphCheckpointReady <-chan *subGraphInterruptError
 	finished                chan struct{}
@@ -613,8 +614,17 @@ func runPreHandler(ta *task, runWrapper runnableCallWrapper) (err error) {
 		}
 	}()
 	if ta.call.preProcessor != nil && !ta.skipPreHandler {
-		nInput, err := runWrapper(ta.ctx, ta.call.preProcessor, ta.input, ta.option...)
+		ctx := ta.ctx
+		var issued *preHandlerInterrupts
+		if isSubGraphCall(ta.call) {
+			// A stream can carry an interrupt from an earlier visit to the
+			// same node. Track only interrupts created by this invocation.
+			issued = &preHandlerInterrupts{}
+			ctx = context.WithValue(ctx, preHandlerInterruptsKey{}, issued)
+		}
+		nInput, err := runWrapper(ctx, ta.call.preProcessor, ta.input, ta.option...)
 		if err != nil {
+			ta.preHandlerInterruptID = issued.matchingID(ctx, err)
 			return fmt.Errorf("run node[%s] pre processor fail: %w", ta.nodeKey, err)
 		}
 		ta.input = nInput
