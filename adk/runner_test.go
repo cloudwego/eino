@@ -17,6 +17,7 @@
 package adk
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -85,6 +86,90 @@ func TestNewRunner(t *testing.T) {
 
 	// Verify that a non-nil runner is returned
 	assert.NotNil(t, runner)
+}
+
+func TestRunnerResumePreservesSourceCheckpointWhenWritingToAnotherID(t *testing.T) {
+	ctx := context.Background()
+	newInterruptingAgent := func(name string) *myAgent {
+		return &myAgent{
+			name: name,
+			runFn: func(ctx context.Context, _ *AgentInput, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+				iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+				gen.Send(StatefulInterrupt(ctx, name, name))
+				gen.Close()
+				return iter
+			},
+			resumeFn: func(_ context.Context, info *ResumeInfo, _ ...AgentRunOption) *AsyncIterator[*AgentEvent] {
+				iter, gen := NewAsyncIteratorPair[*AgentEvent]()
+				assert.Equal(t, name, info.InterruptState)
+				if info.IsResumeTarget {
+					gen.Send(&AgentEvent{Output: &AgentOutput{
+						MessageOutput: &MessageVariant{Message: schema.AssistantMessage(info.ResumeData.(string), nil)},
+					}})
+				}
+				gen.Close()
+				return iter
+			},
+		}
+	}
+	agent, err := NewSequentialAgent(ctx, &SequentialAgentConfig{
+		Name:      "approvals",
+		SubAgents: []Agent{newInterruptingAgent("first"), newInterruptingAgent("second")},
+	})
+	require.NoError(t, err)
+	store := newMyStore()
+	runner := NewRunner(ctx, RunnerConfig{Agent: agent, CheckPointStore: store})
+
+	readEvents := func(iter *AsyncIterator[*AgentEvent]) (interruptID string, replies []string) {
+		t.Helper()
+		for event, ok := iter.Next(); ok; event, ok = iter.Next() {
+			require.NoError(t, event.Err)
+			if event.Action != nil && event.Action.Interrupted != nil {
+				interrupts := event.Action.Interrupted.InterruptContexts
+				require.Len(t, interrupts, 1)
+				interruptID = interrupts[0].ID
+			}
+			if event.Output != nil && event.Output.MessageOutput != nil {
+				replies = append(replies, event.Output.MessageOutput.Message.Content)
+			}
+		}
+		return interruptID, replies
+	}
+
+	firstID, _ := readEvents(runner.Query(ctx, "request", WithCheckPointID("source")))
+	require.NotEmpty(t, firstID)
+	source, exists, err := store.Get(ctx, "source")
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	iter, err := runner.ResumeWithParams(ctx, "source", &ResumeParams{
+		Targets: map[string]any{firstID: "original reply"},
+	}, WithWriteToCheckPointID("branch"))
+	require.NoError(t, err)
+	secondID, replies := readEvents(iter)
+	require.NotEmpty(t, secondID)
+	assert.Equal(t, []string{"original reply"}, replies)
+
+	preserved, exists, err := store.Get(ctx, "source")
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.True(t, bytes.Equal(source, preserved), "resuming into another ID must preserve the source checkpoint")
+
+	iter, err = runner.ResumeWithParams(ctx, "branch", &ResumeParams{
+		Targets: map[string]any{secondID: "second reply"},
+	})
+	require.NoError(t, err)
+	doneID, replies := readEvents(iter)
+	assert.Empty(t, doneID)
+	assert.Equal(t, []string{"second reply"}, replies)
+
+	iter, err = runner.ResumeWithParams(ctx, "source", &ResumeParams{
+		Targets: map[string]any{firstID: "corrected reply"},
+	})
+	require.NoError(t, err)
+	replayedID, replies := readEvents(iter)
+	assert.NotEmpty(t, replayedID)
+	assert.Equal(t, []string{"corrected reply"}, replies)
 }
 
 func TestRunner_Run(t *testing.T) {

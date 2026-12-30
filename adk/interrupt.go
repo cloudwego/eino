@@ -195,6 +195,14 @@ func WithCheckPointID(id string) AgentRunOption {
 	})
 }
 
+// WithWriteToCheckPointID sets where Runner.Resume and Runner.ResumeWithParams
+// save a subsequent checkpoint. By default they save to the ID used to resume.
+func WithWriteToCheckPointID(id string) AgentRunOption {
+	return WrapImplSpecificOptFn(func(t *options) {
+		t.writeToCheckPointID = &id
+	})
+}
+
 func init() {
 	schema.RegisterName[*serialization]("_eino_adk_serialization")
 	schema.RegisterName[*WorkflowInterruptInfo]("_eino_adk_workflow_interrupt_info")
