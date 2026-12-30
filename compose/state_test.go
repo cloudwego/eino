@@ -27,6 +27,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/cloudwego/eino/schema"
 )
@@ -762,4 +763,40 @@ func TestNestedGraphStateConcurrency(t *testing.T) {
 
 	// Note: This test is primarily validated by running with -race flag
 	// If locks don't work correctly, the race detector will catch it
+}
+
+type checkpointOnlySerializer struct {
+	checkpointGobSerializer
+	writes int
+}
+
+func (s *checkpointOnlySerializer) Marshal(v any) ([]byte, error) {
+	if _, ok := v.(*checkpoint); !ok {
+		return nil, fmt.Errorf("unexpected input to checkpoint serializer: %T", v)
+	}
+	s.writes++
+	return s.checkpointGobSerializer.Marshal(v)
+}
+
+func TestSerializerOnlyReceivesCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	codec := &checkpointOnlySerializer{}
+	g := NewGraph[string, string](WithGenLocalState(func(context.Context) *testStruct {
+		return &testStruct{A: "a"}
+	}))
+	require.NoError(t, g.AddLambdaNode("append", concatLambda("b")))
+	require.NoError(t, g.AddEdge(START, "append"))
+	require.NoError(t, g.AddEdge("append", END))
+	r, err := g.Compile(ctx, WithSerializer(codec), WithCheckPointStore(newInMemoryStore()),
+		WithInterruptBeforeNodes([]string{"append"}))
+	require.NoError(t, err)
+
+	_, err = r.Invoke(ctx, "x", WithCheckPointID("cp"))
+	info, ok := ExtractInterruptInfo(err)
+	require.True(t, ok, "%v", err)
+	require.Equal(t, &testStruct{A: "a"}, info.State)
+	require.Equal(t, 1, codec.writes)
+	out, err := r.Invoke(ctx, "", WithCheckPointID("cp"))
+	require.NoError(t, err)
+	require.Equal(t, "xb", out)
 }
