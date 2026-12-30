@@ -220,6 +220,10 @@ func typedRunnerResumeInternalImpl[M MessageType](a TypedAgent[M], store CheckPo
 	enableStreaming := resumeInfo.EnableStreaming
 
 	o := getCommonOptions(nil, opts...)
+	writeToCheckPointID := o.writeToCheckPointID
+	if writeToCheckPointID == nil {
+		writeToCheckPointID = &checkPointID
+	}
 	if o.sharedParentSession {
 		parentSession := getSession(ctx)
 		if parentSession != nil {
@@ -252,7 +256,7 @@ func typedRunnerResumeInternalImpl[M MessageType](a TypedAgent[M], store CheckPo
 		aIter := ra.Resume(ctx, resumeInfo, opts...)
 
 		niter, gen := NewAsyncIteratorPair[*TypedAgentEvent[M]]()
-		go typedRunnerHandleIterImpl(enableStreaming, store, ctx, any(aIter).(*AsyncIterator[*TypedAgentEvent[M]]), gen, &checkPointID, o.cancelCtx)
+		go typedRunnerHandleIterImpl(enableStreaming, store, ctx, any(aIter).(*AsyncIterator[*TypedAgentEvent[M]]), gen, writeToCheckPointID, o.cancelCtx)
 		return niter, nil
 	}
 
@@ -264,7 +268,7 @@ func typedRunnerResumeInternalImpl[M MessageType](a TypedAgent[M], store CheckPo
 	aIter := ra.Resume(ctx, resumeInfo, opts...)
 
 	niter, gen := NewAsyncIteratorPair[*TypedAgentEvent[M]]()
-	go typedRunnerHandleIterImpl(enableStreaming, store, ctx, aIter, gen, &checkPointID, o.cancelCtx)
+	go typedRunnerHandleIterImpl(enableStreaming, store, ctx, aIter, gen, writeToCheckPointID, o.cancelCtx)
 	return niter, nil
 }
 

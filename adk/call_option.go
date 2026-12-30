@@ -22,6 +22,7 @@ type options struct {
 	sharedParentSession  bool
 	sessionValues        map[string]any
 	checkPointID         *string
+	writeToCheckPointID  *string
 	skipTransferMessages bool
 	handlers             []callbacks.Handler
 	cancelCtx            *cancelContext
