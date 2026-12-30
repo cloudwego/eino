@@ -165,7 +165,7 @@ func stripLineNumbers(data string) string {
 func parseFrontmatter(data string) (frontmatter string, content string, err error) {
 	const delimiter = "---"
 
-	data = strings.TrimSpace(data)
+	data = strings.TrimSpace(strings.TrimPrefix(data, "\uFEFF"))
 
 	if !strings.HasPrefix(data, delimiter) {
 		return "", "", fmt.Errorf("file does not start with frontmatter delimiter")
