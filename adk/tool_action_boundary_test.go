@@ -274,3 +274,54 @@ func TestDetachedToolNodeIsNotAnAgentTool(t *testing.T) {
 	require.Equal(t, 2, calls)
 	require.Equal(t, 3, model.calls)
 }
+
+func TestChildAgentHookCannotSelectParentCall(t *testing.T) {
+	for _, id := range []string{"", "outer"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("id=%q/stream=%v", id, stream), func(t *testing.T) {
+				ctx := context.Background()
+				model := &dynamicDirectModel[Message]{responses: []Message{
+					toolCallMsg(toolCall("", "dynamic", "{}")),
+					schema.AssistantMessage("child continued", nil),
+				}}
+				child, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+					Name: "child", Description: "inner", Model: model,
+					ToolsConfig: ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
+						Tools: []tool.BaseTool{&dynamicDirectTool{}},
+					}},
+				})
+				require.NoError(t, err)
+				parent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+					Name: "parent",
+					Model: &dynamicDirectModel[Message]{responses: []Message{
+						toolCallMsg(toolCall(id, "child", `{"request":"work"}`)),
+						schema.AssistantMessage("done", nil),
+					}},
+					ToolsConfig: ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{
+						Tools: []tool.BaseTool{NewAgentTool(ctx, child)},
+					}},
+				})
+				require.NoError(t, err)
+
+				var hooks int
+				hook := WithAfterToolCallsHook(func(ctx context.Context) error {
+					hooks++
+					assert.Equal(t, id, compose.GetToolCallID(ctx))
+					assert.Error(t, SetToolReturnDirectly(ctx))
+					return nil
+				})
+				events, _ := drainEvents(parent.Run(ctx, &AgentInput{EnableStreaming: stream},
+					WithAgentToolRunOptions(map[string][]AgentRunOption{"child": {hook}})))
+				for _, ev := range events {
+					require.NoError(t, ev.Err)
+					if ev.Output != nil && ev.Output.MessageOutput != nil {
+						_, err := ev.Output.MessageOutput.GetMessage()
+						require.NoError(t, err)
+					}
+				}
+				require.Equal(t, 1, hooks)
+				require.Equal(t, 2, model.calls)
+			})
+		}
+	}
+}
