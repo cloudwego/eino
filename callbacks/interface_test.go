@@ -25,9 +25,17 @@ import (
 	"github.com/cloudwego/eino/internal/callbacks"
 )
 
-func TestAppendGlobalHandlers(t *testing.T) {
-	// Clear global handlers before test
+func isolateGlobalHandlers(t *testing.T) {
+	t.Helper()
+	previous := callbacks.GlobalHandlers
 	callbacks.GlobalHandlers = nil
+	t.Cleanup(func() {
+		callbacks.GlobalHandlers = previous
+	})
+}
+
+func TestAppendGlobalHandlers(t *testing.T) {
+	isolateGlobalHandlers(t)
 
 	// Create test handlers
 	handler1 := NewHandlerBuilder().
