@@ -577,7 +577,7 @@ func (r *runner) handleInterrupt(
 		// current graph has enable state
 		if state, ok := ctx.Value(stateKey{}).(*internalState); ok {
 			state.mu.Lock()
-			copiedState, err := deepCopyState(state.state)
+			copiedState, err := r.deepCopyState(state.state)
 			state.mu.Unlock()
 			if err != nil {
 				return fmt.Errorf("failed to copy state: %w", err)
@@ -633,9 +633,19 @@ func (r *runner) handleInterrupt(
 }
 
 // deepCopyState creates a deep copy of the state using serialization
-func deepCopyState(state any) (any, error) {
+func (r *runner) deepCopyState(state any) (any, error) {
 	if state == nil {
 		return nil, nil
+	}
+	// A checkpoint serializer may know how to snapshot a live value that
+	// cannot be copied by walking its exported fields. Keep the usual copy
+	// path for other states and for serializers that only handle checkpoints.
+	if copier, ok := r.options.serializer.(interface {
+		CopyCheckpointState(any) (any, bool, error)
+	}); ok {
+		if cloned, handled, err := copier.CopyCheckpointState(state); handled || err != nil {
+			return cloned, err
+		}
 	}
 	serializer := &serialization.InternalSerializer{}
 	data, err := serializer.Marshal(state)
@@ -723,7 +733,7 @@ func (r *runner) handleInterruptWithSubGraphAndRerunNodes(
 		// current graph has enable state
 		if state, ok := ctx.Value(stateKey{}).(*internalState); ok {
 			state.mu.Lock()
-			copiedState, err_ := deepCopyState(state.state)
+			copiedState, err_ := r.deepCopyState(state.state)
 			state.mu.Unlock()
 			if err_ != nil {
 				return fmt.Errorf("failed to copy state: %w", err_)

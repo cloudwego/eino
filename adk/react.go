@@ -103,6 +103,17 @@ func init() {
 	schema.RegisterName[*agenticReactInput]("_eino_adk_agentic_react_input")
 }
 
+func (s *typedState[M]) pendingToolStream() interface{ Close() } {
+	if s == nil || s.ReturnDirectlyEvent == nil || s.ReturnDirectlyEvent.Output == nil {
+		return nil
+	}
+	msg := s.ReturnDirectlyEvent.Output.MessageOutput
+	if msg == nil || !msg.IsStreaming || msg.MessageStream == nil {
+		return nil
+	}
+	return msg.MessageStream
+}
+
 func (s *typedState[M]) getReturnDirectlyEvent() *TypedAgentEvent[M] {
 	return s.ReturnDirectlyEvent
 }

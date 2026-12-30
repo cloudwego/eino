@@ -1167,7 +1167,8 @@ func (a *TypedChatModelAgent[M]) buildMessageReActRunFunc(_ context.Context, bc 
 					}, nil
 				}),
 			).
-			AppendGraph(g, compose.WithNodeName("ReAct"), compose.WithGraphCompileOptions(compose.WithMaxRunSteps(math.MaxInt)))
+			AppendGraph(g, compose.WithNodeName("ReAct"), compose.WithGraphCompileOptions(
+				compose.WithMaxRunSteps(math.MaxInt), compose.WithSerializer(&gobSerializer{})))
 
 		var compileOptions []compose.GraphCompileOption
 		compileOptions = append(compileOptions,
@@ -1297,7 +1298,8 @@ func (a *TypedChatModelAgent[M]) buildAgenticReActRunFunc(_ context.Context, bc 
 					}, nil
 				}),
 			).
-			AppendGraph(g, compose.WithNodeName("ReAct"), compose.WithGraphCompileOptions(compose.WithMaxRunSteps(math.MaxInt)))
+			AppendGraph(g, compose.WithNodeName("ReAct"), compose.WithGraphCompileOptions(
+				compose.WithMaxRunSteps(math.MaxInt), compose.WithSerializer(&gobSerializer{})))
 
 		var compileOptions []compose.GraphCompileOption
 		compileOptions = append(compileOptions,
@@ -1702,6 +1704,34 @@ func getComposeOptions(opts []AgentRunOption) []compose.Option {
 }
 
 type gobSerializer struct{}
+
+// CopyCheckpointState lets the inner ReAct graph use the message variant's
+// gob codec before the outer chain persists the checkpoint. A field-by-field
+// copy would keep a StreamReader but lose its backing data.
+func (g *gobSerializer) CopyCheckpointState(state any) (any, bool, error) {
+	var stream interface{ Close() }
+	switch s := state.(type) {
+	case *State:
+		stream = s.pendingToolStream()
+	case *agenticState:
+		stream = s.pendingToolStream()
+	}
+	if stream == nil {
+		return nil, false, nil
+	}
+	defer stream.Close()
+
+	// Encode through the interface to retain the registered state type.
+	data, err := g.Marshal(&state)
+	if err != nil {
+		return nil, true, err
+	}
+	var cloned any
+	if err := g.Unmarshal(data, &cloned); err != nil {
+		return nil, true, err
+	}
+	return cloned, true, nil
+}
 
 func (g *gobSerializer) Marshal(v any) ([]byte, error) {
 	buf := new(bytes.Buffer)
