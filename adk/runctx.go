@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cloudwego/eino/internal/gmap"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -34,6 +35,10 @@ import (
 type runSession struct {
 	Values    map[string]any
 	valuesMtx *sync.Mutex
+
+	// ToolDefaults records only the tool names resolved as parameterless
+	// for each assistant message. Parallel lanes share it under valuesMtx.
+	ToolDefaults map[string]map[string]bool
 
 	Events     []*agentEventWrapper
 	LaneEvents *laneEvents
@@ -238,6 +243,33 @@ func GetSessionValue(ctx context.Context, key string) (any, bool) {
 	}
 
 	return session.getValue(key)
+}
+
+func (rs *runSession) recordToolDefaults(id string, names map[string]bool) {
+	if id == "" {
+		return
+	}
+	rs.valuesMtx.Lock()
+	if rs.ToolDefaults == nil {
+		rs.ToolDefaults = make(map[string]map[string]bool)
+	}
+	// A resume may dispatch only the interrupted calls. Merge into a new map
+	// so historyMessage can read the previous batch after releasing the lock.
+	rs.ToolDefaults[id] = gmap.Concat(rs.ToolDefaults[id], names)
+	rs.valuesMtx.Unlock()
+}
+
+func (rs *runSession) historyMessage(msg Message) Message {
+	if len(msg.ToolCalls) == 0 {
+		return msg
+	}
+	rs.valuesMtx.Lock()
+	names := rs.ToolDefaults[GetMessageID(msg)]
+	rs.valuesMtx.Unlock()
+	if names != nil {
+		return withToolDefaults(msg, names)
+	}
+	return msg
 }
 
 func (rs *runSession) addEvent(event *AgentEvent) {
@@ -484,11 +516,18 @@ func forkRunCtx(ctx context.Context) context.Context {
 
 	// Create a new session for the child lane by manually copying the parent's session fields.
 	// This is crucial to ensure a new mutex is created and that the LaneEvents pointer is unique.
-	childSession := &runSession{
-		Events:    parentRunCtx.Session.Events, // Share the committed history
-		Values:    parentRunCtx.Session.Values, // Share the values map
-		valuesMtx: parentRunCtx.Session.valuesMtx,
+	parentRunCtx.Session.valuesMtx.Lock()
+	if parentRunCtx.Session.ToolDefaults == nil {
+		parentRunCtx.Session.ToolDefaults = make(map[string]map[string]bool)
 	}
+	childSession := &runSession{
+		ToolDefaults: parentRunCtx.Session.ToolDefaults,
+		Events:       parentRunCtx.Session.Events, // Share the committed history
+		Values:       parentRunCtx.Session.Values, // Share the values map
+		valuesMtx:    parentRunCtx.Session.valuesMtx,
+	}
+
+	parentRunCtx.Session.valuesMtx.Unlock()
 
 	// Fork the lane events within the new session struct.
 	childSession.LaneEvents = &laneEvents{

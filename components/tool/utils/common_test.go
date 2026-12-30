@@ -17,10 +17,16 @@
 package utils
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/internal/toolarg"
+	"github.com/cloudwego/eino/schema"
 )
 
 func TestMarshalString(t *testing.T) {
@@ -184,4 +190,27 @@ func TestMarshalStringConsistency(t *testing.T) {
 		// Should not be double-encoded
 		assert.NotEqual(t, fmt.Sprintf(`"%s"`, input), result)
 	})
+}
+
+func TestEmptyJSONArgumentsRequireExplicitDefault(t *testing.T) {
+	ctx := context.Background()
+	info := &schema.ToolInfo{Name: "ping"}
+	ping := NewTool(info, func(context.Context, struct{}) (string, error) {
+		return "pong", nil
+	})
+	_, err := ping.InvokableRun(ctx, "")
+	require.Error(t, err)
+
+	opt := tool.WrapImplSpecificOptFn(func(o *toolarg.Defaults) { o.Target = info })
+	out, err := ping.InvokableRun(ctx, "", opt)
+	require.NoError(t, err)
+	require.Equal(t, "pong", out)
+	_, err = ping.InvokableRun(ctx, "{", opt)
+	require.Error(t, err)
+
+	other := NewTool(&schema.ToolInfo{Name: "ping"}, func(context.Context, struct{}) (string, error) {
+		return "other", nil
+	})
+	_, err = other.InvokableRun(ctx, "", opt)
+	require.Error(t, err, "forwarded options must not default a different tool's arguments")
 }

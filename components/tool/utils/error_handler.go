@@ -21,6 +21,7 @@ import (
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
+	"github.com/cloudwego/eino/internal/toolarg"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -40,7 +41,6 @@ type ErrorHandler func(context.Context, error) string
 // Returns:
 //   - A wrapped BaseTool that handles errors internally based on its capabilities
 func WrapToolWithErrorHandler(t tool.BaseTool, h ErrorHandler) tool.BaseTool {
-	ih := &infoHelper{info: t.Info}
 	var s tool.StreamableTool
 	if st, ok := t.(tool.StreamableTool); ok {
 		s = st
@@ -50,7 +50,7 @@ func WrapToolWithErrorHandler(t tool.BaseTool, h ErrorHandler) tool.BaseTool {
 			return WrapInvokableToolWithErrorHandler(it, h)
 		} else {
 			return &combinedErrorWrapper{
-				infoHelper: ih,
+				infoHelper: newInfoHelper(t),
 				errorHelper: &errorHelper{
 					i: it.InvokableRun,
 					h: h,
@@ -80,7 +80,7 @@ func WrapToolWithErrorHandler(t tool.BaseTool, h ErrorHandler) tool.BaseTool {
 //   - A wrapped InvokableTool that handles errors internally
 func WrapInvokableToolWithErrorHandler(t tool.InvokableTool, h ErrorHandler) tool.InvokableTool {
 	return &errorWrapper{
-		infoHelper: &infoHelper{info: t.Info},
+		infoHelper: newInfoHelper(t),
 		errorHelper: &errorHelper{
 			i: t.InvokableRun,
 			h: h,
@@ -101,7 +101,7 @@ func WrapInvokableToolWithErrorHandler(t tool.InvokableTool, h ErrorHandler) too
 //   - A wrapped StreamableTool that handles errors internally
 func WrapStreamableToolWithErrorHandler(t tool.StreamableTool, h ErrorHandler) tool.StreamableTool {
 	return &streamErrorWrapper{
-		infoHelper: &infoHelper{info: t.Info},
+		infoHelper: newInfoHelper(t),
 		streamErrorHelper: &streamErrorHelper{
 			s: t.StreamableRun,
 			h: h,
@@ -126,7 +126,12 @@ type combinedErrorWrapper struct {
 }
 
 type infoHelper struct {
+	toolarg.WrappedInput
 	info func(ctx context.Context) (*schema.ToolInfo, error)
+}
+
+func newInfoHelper(t tool.BaseTool) *infoHelper {
+	return &infoHelper{WrappedInput: toolarg.InputOf(t), info: t.Info}
 }
 
 func (i *infoHelper) Info(ctx context.Context) (*schema.ToolInfo, error) {

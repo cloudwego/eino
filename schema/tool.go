@@ -26,6 +26,8 @@ import (
 
 	"github.com/eino-contrib/jsonschema"
 	orderedmap "github.com/wk8/go-ordered-map/v2"
+
+	"github.com/cloudwego/eino/internal/gmap"
 )
 
 // DataType is the type of the parameter.
@@ -298,6 +300,60 @@ func NewParamsOneOfByJSONSchema(s *jsonschema.Schema) *ParamsOneOf {
 	return &ParamsOneOf{
 		jsonschema: s,
 	}
+}
+
+// Copy preserves the parameter representation while isolating the top-level
+// object parameter definitions. A ParameterInfo map remains shared and is
+// converted to a fresh schema by each call to [ParamsOneOf.ToJSONSchema].
+// For a supplied JSON schema, Copy duplicates the root, property indexes,
+// required and dependent names, property count bounds, the additionalProperties
+// root, and the allOf, anyOf, oneOf, enum and $defs containers. Their nested
+// schemas and values, and other metadata, remain shared.
+func (p *ParamsOneOf) Copy() *ParamsOneOf {
+	if p == nil {
+		return nil
+	}
+	if p.jsonschema == nil {
+		return NewParamsOneOfByParams(p.params)
+	}
+	root := *p.jsonschema
+	root.TypeEnhanced = cloneSlice(root.TypeEnhanced)
+	root.Required = cloneSlice(root.Required)
+	root.AllOf = cloneSlice(root.AllOf)
+	root.AnyOf = cloneSlice(root.AnyOf)
+	root.OneOf = cloneSlice(root.OneOf)
+	root.Enum = cloneSlice(root.Enum)
+	root.Definitions = gmap.Clone(root.Definitions)
+	root.DependentRequired = gmap.Clone(root.DependentRequired)
+	for name, required := range root.DependentRequired {
+		root.DependentRequired[name] = cloneSlice(required)
+	}
+	root.DependentSchemas = gmap.Clone(root.DependentSchemas)
+	root.PatternProperties = gmap.Clone(root.PatternProperties)
+	if root.MinProperties != nil {
+		minimum := *root.MinProperties
+		root.MinProperties = &minimum
+	}
+	if root.MaxProperties != nil {
+		maximum := *root.MaxProperties
+		root.MaxProperties = &maximum
+	}
+	if root.AdditionalProperties != nil {
+		additional := *root.AdditionalProperties
+		root.AdditionalProperties = &additional
+	}
+	if props := root.Properties; props != nil {
+		root.Properties = orderedmap.New[string, *jsonschema.Schema](props.Len())
+		for pair := props.Oldest(); pair != nil; pair = pair.Next() {
+			root.Properties.Set(pair.Key, pair.Value)
+		}
+	}
+	return NewParamsOneOfByJSONSchema(&root)
+}
+
+func cloneSlice[T any](s []T) []T {
+	// Preserve the distinction between nil and an empty slice for TypeEnhanced.
+	return append(s[:0:0], s...)
 }
 
 // ToJSONSchema parses ParamsOneOf, converts the parameter description that user actually provides, into the format ready to be passed to Model.
