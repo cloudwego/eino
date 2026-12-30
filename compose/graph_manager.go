@@ -186,34 +186,32 @@ func (c *channelManager) updateDependencies(_ context.Context, dependenciesMap m
 	return nil
 }
 
-func (c *channelManager) getFromReadyChannels(_ context.Context) (map[string]any, error) {
+func (c *channelManager) readChannel(target string) (any, bool, error) {
+	v, ready, err := c.channels[target].get(c.isStream, target, c.edgeHandlerManager)
+	if err != nil {
+		return nil, false, fmt.Errorf("get value from ready channel[%s] fail: %w", target, err)
+	}
+	if ready {
+		v, err = c.preNodeHandlerManager.handle(target, v, c.isStream)
+	}
+	return v, ready, err
+}
+
+func (c *channelManager) getFromReadyChannels(skipEnd bool) (map[string]any, error) {
 	result := make(map[string]any)
-	for target, ch := range c.channels {
-		v, ready, err := ch.get(c.isStream, target, c.edgeHandlerManager)
+	for target := range c.channels {
+		if skipEnd && target == END {
+			continue
+		}
+		v, ready, err := c.readChannel(target)
 		if err != nil {
-			return nil, fmt.Errorf("get value from ready channel[%s] fail: %w", target, err)
+			return nil, err
 		}
 		if ready {
-			v, err = c.preNodeHandlerManager.handle(target, v, c.isStream)
-			if err != nil {
-				return nil, err
-			}
 			result[target] = v
 		}
 	}
 	return result, nil
-}
-
-func (c *channelManager) updateAndGet(ctx context.Context, values map[string]map[string]any, dependencies map[string][]string) (map[string]any, error) {
-	err := c.updateValues(ctx, values)
-	if err != nil {
-		return nil, fmt.Errorf("update channel fail: %w", err)
-	}
-	err = c.updateDependencies(ctx, dependencies)
-	if err != nil {
-		return nil, fmt.Errorf("update channel fail: %w", err)
-	}
-	return c.getFromReadyChannels(ctx)
 }
 
 func (c *channelManager) reportBranch(from string, skippedNodes []string) error {
@@ -283,6 +281,18 @@ type taskManager struct {
 	deadline *time.Time
 
 	persistRerunInput bool
+}
+
+func (t *taskManager) interruptRequested() bool {
+	if t.cancel == nil {
+		return false
+	}
+	select {
+	case <-t.cancel.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (t *taskManager) execute(currentTask *task) {

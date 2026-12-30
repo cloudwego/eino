@@ -87,6 +87,9 @@ func (r *runner) invoke(ctx context.Context, input any, opts ...Option) (any, er
 }
 
 func (r *runner) transform(ctx context.Context, input streamReader, opts ...Option) (streamReader, error) {
+	if r.options.localInterrupts {
+		return nil, newGraphRunError(errors.New("WithLocalInterrupts only supports Invoke"))
+	}
 	s, err := r.run(ctx, true, input, opts...)
 	if err != nil {
 		return nil, err
@@ -143,113 +146,88 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 		return nil, newGraphRunError(fmt.Errorf("graph extract option fail: %w", extractErr))
 	}
 
-	// Extract CheckPointID
+	path, isSubGraph := getNodePath(ctx)
 	checkPointID, writeToCheckPointID, stateModifier, forceNewRun := getCheckPointInfo(opts...)
 	subGraphCheckpointPublisher := getSubGraphCheckpointPublisher(opts...)
-	if checkPointID != nil && r.checkPointer.store == nil {
-		return nil, newGraphRunError(fmt.Errorf("receive checkpoint id but have not set checkpoint store"))
+	ctx, cp, err := r.loadCheckPoint(ctx, path, cm, checkPointID, stateModifier, forceNewRun)
+	if err != nil {
+		return nil, err
+	}
+	if cp == nil && r.runCtx != nil {
+		ctx = r.runCtx(ctx)
+	}
+	ctx, input = onGraphStart(ctx, input, isStream)
+	haveOnStart = true
+
+	// A DAG can accumulate waits over several batches. Keep them local to
+	// this invocation so concurrent calls do not share interrupt state.
+	local := r.options.localInterrupts
+	tempInfo := newInterruptTempInfo()
+	saveInterrupt := func(pending []*task) error {
+		return r.handleInterrupt(ctx, tempInfo, pending, cm.channels, isStream, isSubGraph,
+			writeToCheckPointID, subGraphCheckpointPublisher)
 	}
 
-	// Extract subgraph
-	path, isSubGraph := getNodePath(ctx)
-
-	// load checkpoint from ctx/store or init graph
-	initialized := false
 	var nextTasks []*task
-	if cp := getCheckPointFromCtx(ctx); cp != nil {
-		// in subgraph, try to load checkpoint from ctx
-		initialized = true
-
-		if err = r.validateCheckpointIntegrity(cp); err != nil {
-			return nil, newGraphRunError(fmt.Errorf("invalid checkpoint: %w", err))
+	if cp != nil {
+		if local {
+			// Default-mode checkpoints may leave ready siblings in channels.
+			// Only newly ready nodes can hit another before breakpoint.
+			if !tm.interruptRequested() {
+				tempInfo.interruptBeforeNodes, err = r.restoreReadyInputs(cm, cp)
+				if err != nil {
+					return nil, newGraphRunError(fmt.Errorf("restore ready inputs fail: %w", err))
+				}
+				// A timed-out task can still mutate the state it received.
+				// Save only the previous waits, before handing state to tasks.
+				if tm.cancel != nil && len(cp.RerunNodes) > 0 && !tempInfo.hasBreakpoint() {
+					tempInfo.previousWaits, err = r.checkPointer.snapshotSerializer(ctx).Marshal(&checkpoint{
+						InterruptID2Addr:  cp.InterruptID2Addr,
+						InterruptID2State: cp.InterruptID2State,
+					})
+					if err != nil {
+						return nil, newGraphRunError(fmt.Errorf("snapshot interrupt state: %w", err))
+					}
+				}
+			}
+			// Building tasks consumes nested checkpoints and resume targets.
+			// Stop before doing either, including when only END is ready.
+			if tempInfo.hasBreakpoint() || tm.interruptRequested() {
+				tempInfo.restored = cp
+				return nil, saveInterrupt(nil)
+			}
 		}
-		ctx, err = r.restoreCheckPointState(ctx, *path, getStateModifier(ctx), cp, isStream, cm)
-		if err != nil {
-			return nil, err
-		}
-
-		ctx, input = onGraphStart(ctx, input, isStream)
-		haveOnStart = true
 
 		nextTasks, err = r.restoreTasks(ctx, cp.Inputs, cp.SkipPreHandler, cp.RerunNodes, isStream, optMap)
 		if err != nil {
 			return nil, newGraphRunError(fmt.Errorf("restore tasks fail: %w", err))
 		}
-	} else if checkPointID != nil && !forceNewRun {
-		cp, err = getCheckPointFromStore(ctx, *checkPointID, r.checkPointer)
-		if err != nil {
-			return nil, newGraphRunError(fmt.Errorf("load checkpoint from store fail: %w", err))
-		}
-		if cp != nil {
-			// load checkpoint from store
-			initialized = true
-
-			if err = r.validateCheckpointIntegrity(cp); err != nil {
-				return nil, newGraphRunError(fmt.Errorf("invalid checkpoint: %w", err))
-			}
-			ctx = setStateModifier(ctx, stateModifier)
-			ctx = setCheckPointToCtx(ctx, cp)
-
-			ctx, err = r.restoreCheckPointState(ctx, *NewNodePath(), stateModifier, cp, isStream, cm)
-			if err != nil {
-				return nil, err
-			}
-
-			ctx, input = onGraphStart(ctx, input, isStream)
-			haveOnStart = true
-
-			nextTasks, err = r.restoreTasks(ctx, cp.Inputs, cp.SkipPreHandler, cp.RerunNodes, isStream, optMap)
-			if err != nil {
-				return nil, newGraphRunError(fmt.Errorf("restore tasks fail: %w", err))
-			}
-		}
-	}
-	if !initialized {
-		// have not inited from checkpoint
-		if r.runCtx != nil {
-			ctx = r.runCtx(ctx)
-		}
-
-		ctx, input = onGraphStart(ctx, input, isStream)
-		haveOnStart = true
-
+	} else {
 		var isEnd bool
 		nextTasks, result, isEnd, err = r.calculateNextTasks(ctx, []*task{{
 			nodeKey: START,
 			call:    r.inputChannels,
 			output:  input,
-		}}, isStream, cm, optMap)
+		}}, cm, optMap)
 		if err != nil {
 			return nil, newGraphRunError(fmt.Errorf("calculate next tasks fail: %w", err))
 		}
 		if isEnd {
 			return result, nil
 		}
-		if len(nextTasks) == 0 {
+		if len(nextTasks) == 0 && !local {
 			return nil, newGraphRunError(fmt.Errorf("no tasks to execute after graph start"))
 		}
 
-		if keys := getHitKey(nextTasks, r.interruptBeforeNodes); len(keys) > 0 {
-			tempInfo := newInterruptTempInfo()
-			tempInfo.interruptBeforeNodes = append(tempInfo.interruptBeforeNodes, keys...)
-			return nil, r.handleInterrupt(ctx,
-				tempInfo,
-				nextTasks,
-				cm.channels,
-				isStream,
-				isSubGraph,
-				writeToCheckPointID,
-				subGraphCheckpointPublisher,
-			)
+		// A START branch can request a stop before the first batch is submitted.
+		tempInfo.interruptBeforeNodes = getHitKey(nextTasks, r.interruptBeforeNodes)
+		if tempInfo.hasBreakpoint() || (local && tm.interruptRequested()) {
+			return nil, saveInterrupt(nextTasks)
 		}
 	}
 
-	// used to reporting NoTask error
-	var lastCompletedTask []*task
-
-	// Main execution loop.
+	var lastCompletedTasks []*task
 	for step := 0; ; step++ {
-		// Check for context cancellation.
 		select {
 		case <-ctx.Done():
 			_, _ = tm.waitAll()
@@ -260,123 +238,88 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 			return nil, newGraphRunError(ErrExceedMaxSteps)
 		}
 
-		// 1. submit next tasks
-		// 2. get completed tasks
-		// 3. calculate next tasks
+		if len(nextTasks) == 0 && tm.num == 0 {
+			// Reading END converts and consumes its inputs. Keep them in the
+			// checkpoint until every independent path has finished.
+			if local {
+				if tempInfo.hasWaitingNodes() {
+					return nil, saveInterrupt(nil)
+				}
+				value, ready, readErr := cm.readChannel(END)
+				if readErr != nil {
+					return nil, newGraphRunError(readErr)
+				}
+				if ready {
+					return value, nil
+				}
+			}
+			return nil, newGraphRunError(fmt.Errorf("no tasks to execute, last completed nodes: %v", printTask(lastCompletedTasks)))
+		}
 
-		err = tm.submit(nextTasks)
-		if err != nil {
+		if err = tm.submit(nextTasks); err != nil {
 			return nil, newGraphRunError(fmt.Errorf("failed to submit tasks: %w", err))
 		}
 
-		var totalCanceledTasks []*task
-
-		completedTasks, canceled, canceledTasks := tm.wait()
-		totalCanceledTasks = append(totalCanceledTasks, canceledTasks...)
-		tempInfo := newInterruptTempInfo()
-		tempInfo.collectCanceledInfo(canceled, canceledTasks, completedTasks)
-
-		err = r.resolveInterruptCompletedTasks(tempInfo, completedTasks)
-		if err != nil {
-			return nil, err // err has been wrapped
+		completed, canceled, timedOut := tm.wait()
+		if !local {
+			tempInfo.collectCanceledInfo(canceled, timedOut, completed)
 		}
-
-		if len(tempInfo.subGraphInterrupts)+len(tempInfo.interruptRerunNodes) > 0 {
-			var newCompletedTasks []*task
-			newCompletedTasks, canceledTasks = tm.waitAll()
-			totalCanceledTasks = append(totalCanceledTasks, canceledTasks...)
-			for _, ct := range canceledTasks {
-				// handle timeout tasks as rerun
-				tempInfo.interruptRerunNodes = append(tempInfo.interruptRerunNodes, ct.nodeKey)
-			}
-
-			err = r.resolveInterruptCompletedTasks(tempInfo, newCompletedTasks)
-			if err != nil {
-				return nil, err // err has been wrapped
-			}
-
-			// subgraph has interrupted
-			// save other completed tasks to channel
-			// save interrupted subgraph as next task with SkipPreHandler
-			// report current graph interrupt info
-			return nil, r.handleInterruptWithSubGraphAndRerunNodes(
-				ctx,
-				tempInfo,
-				append(append(completedTasks, newCompletedTasks...), totalCanceledTasks...), // canceled tasks are handled as rerun
-				writeToCheckPointID,
-				isSubGraph,
-				cm,
-				isStream,
-				subGraphCheckpointPublisher,
-			)
+		if err = r.resolveInterruptCompletedTasks(tempInfo, completed); err != nil {
+			return nil, err
 		}
+		lastCompletedTasks = completed
 
-		if len(completedTasks) == 0 {
-			return nil, newGraphRunError(fmt.Errorf("no tasks to execute, last completed nodes: %v", printTask(lastCompletedTask)))
-		}
-		lastCompletedTask = completedTasks
-
-		var isEnd bool
-		nextTasks, result, isEnd, err = r.calculateNextTasks(ctx, completedTasks, isStream, cm, optMap)
-		if err != nil {
-			return nil, newGraphRunError(fmt.Errorf("failed to calculate next tasks: %w", err))
-		}
-		if isEnd {
-			return result, nil
-		}
-
-		tempInfo.interruptBeforeNodes = getHitKey(nextTasks, r.interruptBeforeNodes)
-
-		if len(tempInfo.interruptBeforeNodes) > 0 || len(tempInfo.interruptAfterNodes) > 0 {
-			var newCompletedTasks []*task
-			newCompletedTasks, canceledTasks = tm.waitAll()
-			totalCanceledTasks = append(totalCanceledTasks, canceledTasks...)
-			for _, ct := range canceledTasks {
-				tempInfo.interruptRerunNodes = append(tempInfo.interruptRerunNodes, ct.nodeKey)
-			}
-
-			err = r.resolveInterruptCompletedTasks(tempInfo, newCompletedTasks)
-			if err != nil {
-				return nil, err // err has been wrapped
-			}
-
-			if len(tempInfo.subGraphInterrupts)+len(tempInfo.interruptRerunNodes) > 0 {
-				return nil, r.handleInterruptWithSubGraphAndRerunNodes(
-					ctx,
-					tempInfo,
-					append(append(completedTasks, newCompletedTasks...), totalCanceledTasks...),
-					writeToCheckPointID,
-					isSubGraph,
-					cm,
-					isStream,
-					subGraphCheckpointPublisher,
-				)
-			}
-
-			var newNextTasks []*task
-			newNextTasks, result, isEnd, err = r.calculateNextTasks(ctx, newCompletedTasks, isStream, cm, optMap)
+		// By default an interrupt stops scheduling immediately. In local
+		// mode only successful tasks release their successors' dependencies.
+		if local || !tempInfo.hasWaitingNodes() {
+			var isEnd bool
+			nextTasks, result, isEnd, err = r.calculateNextTasks(ctx, tempInfo.successfulTasks(completed), cm, optMap)
 			if err != nil {
 				return nil, newGraphRunError(fmt.Errorf("failed to calculate next tasks: %w", err))
 			}
-
 			if isEnd {
 				return result, nil
 			}
 
-			tempInfo.interruptBeforeNodes = append(tempInfo.interruptBeforeNodes, getHitKey(newNextTasks, r.interruptBeforeNodes)...)
-
-			// simple interrupt
-			return nil, r.handleInterrupt(
-				ctx,
-				tempInfo,
-				append(nextTasks, newNextTasks...),
-				cm.channels,
-				isStream,
-				isSubGraph,
-				writeToCheckPointID,
-				subGraphCheckpointPublisher,
-			)
+			// A post-handler or branch may request a stop after wait received
+			// the task result. Do not submit its successors on the next step.
+			if local {
+				canceled = canceled || tm.interruptRequested()
+				tempInfo.collectCanceledInfo(canceled, timedOut, completed)
+			}
+			tempInfo.interruptBeforeNodes = getHitKey(nextTasks, r.interruptBeforeNodes)
+			if !canceled && !tempInfo.hasBreakpoint() {
+				continue
+			}
 		}
+
+		// A global stop drains outstanding work under the existing timeout.
+		// Include late interrupts in the same checkpoint as earlier waits.
+		drained, timedOut := tm.waitAll()
+		tempInfo.addTimedOut(timedOut)
+		if err = r.resolveInterruptCompletedTasks(tempInfo, drained); err != nil {
+			return nil, err
+		}
+		if !local && tempInfo.hasWaitingNodes() {
+			// Preserve the default checkpoint layout: leave ready data in
+			// the channels and restore only the interrupted tasks up front.
+			successful := tempInfo.successfulTasks(append(completed, drained...))
+			if err = r.forwardCompletedTasks(ctx, successful, cm); err != nil {
+				return nil, fmt.Errorf("failed to forward completed tasks in interrupt: %w", err)
+			}
+			return nil, saveInterrupt(nil)
+		}
+
+		more, value, isEnd, calcErr := r.calculateNextTasks(ctx, tempInfo.successfulTasks(drained), cm, optMap)
+		if calcErr != nil {
+			return nil, newGraphRunError(fmt.Errorf("failed to calculate next tasks: %w", calcErr))
+		}
+		if isEnd {
+			return value, nil
+		}
+
+		tempInfo.interruptBeforeNodes = append(tempInfo.interruptBeforeNodes, getHitKey(more, r.interruptBeforeNodes)...)
+		return nil, saveInterrupt(append(nextTasks, more...))
 	}
 }
 
@@ -398,6 +341,36 @@ func (r *runner) resolveMaxSteps(maxSteps int, opts []Option) (int, error) {
 		return 0, newGraphRunError(errors.New("max run steps limit must be at least 1"))
 	}
 	return maxSteps, nil
+}
+
+func (r *runner) loadCheckPoint(ctx context.Context, path *NodePath, cm *channelManager,
+	checkPointID *string, stateModifier StateModifier, forceNewRun bool) (context.Context, *checkpoint, error) {
+	if checkPointID != nil && r.checkPointer.store == nil {
+		return ctx, nil, newGraphRunError(fmt.Errorf("receive checkpoint id but have not set checkpoint store"))
+	}
+	// A nested checkpoint supplied by the parent takes precedence over the store.
+	cp := getCheckPointFromCtx(ctx)
+	fromStore := cp == nil && checkPointID != nil && !forceNewRun
+	var err error
+	if fromStore {
+		cp, err = getCheckPointFromStore(ctx, *checkPointID, r.checkPointer)
+		if err != nil {
+			return ctx, nil, newGraphRunError(fmt.Errorf("load checkpoint from store fail: %w", err))
+		}
+	}
+	if cp == nil {
+		return ctx, nil, nil
+	}
+	if err = r.validateCheckpointIntegrity(cp); err != nil {
+		return ctx, nil, newGraphRunError(fmt.Errorf("invalid checkpoint: %w", err))
+	}
+	if fromStore {
+		path = NewNodePath()
+		ctx = setStateModifier(ctx, stateModifier)
+		ctx = setCheckPointToCtx(ctx, cp, r.checkPointer.serializer)
+	}
+	ctx, err = r.restoreCheckPointState(ctx, *path, getStateModifier(ctx), cp, cm.isStream, cm)
+	return ctx, cp, err
 }
 
 func (r *runner) restoreCheckPointState(
@@ -442,23 +415,104 @@ func (r *runner) restoreCheckPointState(
 	return ctx, nil
 }
 
+func (r *runner) restoreReadyInputs(cm *channelManager, cp *checkpoint) ([]string, error) {
+	ready, err := cm.getFromReadyChannels(true)
+	if err != nil {
+		return nil, err
+	}
+	if cp.Inputs == nil {
+		cp.Inputs = make(map[string]any)
+	}
+	for _, key := range cp.RerunNodes {
+		delete(ready, key)
+	}
+	for key, input := range ready {
+		if _, pending := cp.Inputs[key]; pending {
+			delete(ready, key)
+			continue
+		}
+		cp.Inputs[key] = input
+	}
+	var before []string
+	for _, key := range r.interruptBeforeNodes {
+		if _, ok := ready[key]; ok {
+			before = append(before, key)
+		}
+	}
+	return before, nil
+}
+
 func newInterruptTempInfo() *interruptTempInfo {
 	return &interruptTempInfo{
 		subGraphInterrupts:  map[string]*subGraphInterruptError{},
-		interruptTaskNodes:  map[string]struct{}{},
+		rerunInputs:         make(map[string]any),
 		interruptRerunExtra: map[string]any{},
 	}
 }
 
 type interruptTempInfo struct {
+	restored             *checkpoint
 	subGraphInterrupts   map[string]*subGraphInterruptError
-	interruptTaskNodes   map[string]struct{}
+	subGraphBreakpoint   bool
 	interruptRerunNodes  []string
 	interruptBeforeNodes []string
 	interruptAfterNodes  []string
 	interruptRerunExtra  map[string]any
+	rerunInputs          map[string]any // A nil value marks a rerun without a persisted input.
+	timedOut             map[string]bool
+	previousWaits        []byte
 
 	signals []*core.InterruptSignal
+}
+
+func (ti *interruptTempInfo) hasWaitingNodes() bool {
+	return len(ti.subGraphInterrupts) > 0 || len(ti.interruptRerunNodes) > 0
+}
+
+func (ti *interruptTempInfo) hasBreakpoint() bool {
+	return ti.subGraphBreakpoint || len(ti.interruptBeforeNodes) > 0 || len(ti.interruptAfterNodes) > 0
+}
+
+// Breakpoints stop scheduling in the enclosing graph, but their node names
+// stay in the graph that owns them. Ordinary subgraph waits remain local.
+func hasNestedBreakpoint(info *InterruptInfo) bool {
+	if info == nil {
+		return false
+	}
+	if len(info.BeforeNodes) > 0 || len(info.AfterNodes) > 0 {
+		return true
+	}
+	for _, sub := range info.SubGraphs {
+		if hasNestedBreakpoint(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// The reporting task can be a consumer of an interrupted stream. Only
+// persist the original input of the producer that will actually rerun.
+func (ti *interruptTempInfo) addRerun(key string, t *task) {
+	if _, exists := ti.rerunInputs[key]; !exists {
+		ti.interruptRerunNodes = append(ti.interruptRerunNodes, key)
+		ti.rerunInputs[key] = nil
+	}
+	if t.nodeKey == key && t.originalInput != nil {
+		ti.rerunInputs[key] = t.originalInput
+	}
+}
+
+func (ti *interruptTempInfo) successfulTasks(completed []*task) []*task {
+	if !ti.hasWaitingNodes() {
+		return completed
+	}
+	var successful []*task
+	for _, t := range completed {
+		if _, rerun := ti.rerunInputs[t.nodeKey]; !rerun && t.err == nil {
+			successful = append(successful, t)
+		}
+	}
+	return successful
 }
 
 func (ti *interruptTempInfo) appendSignal(signal *core.InterruptSignal) {
@@ -473,16 +527,30 @@ func (ti *interruptTempInfo) appendSignal(signal *core.InterruptSignal) {
 	ti.signals = append(ti.signals, signal)
 }
 
+func (ti *interruptTempInfo) addTimedOut(tasks []*task) {
+	for _, t := range tasks {
+		ti.addRerun(t.nodeKey, t)
+		if ti.previousWaits == nil {
+			continue
+		}
+		if ti.timedOut == nil {
+			ti.timedOut = make(map[string]bool, len(tasks))
+		}
+		ti.timedOut[t.nodeKey] = true
+	}
+}
+
 func (ti *interruptTempInfo) collectCanceledInfo(canceled bool, canceledTasks, completedTasks []*task) {
 	if !canceled {
 		return
 	}
 
 	if len(canceledTasks) > 0 {
-		for _, t := range canceledTasks {
-			ti.interruptRerunNodes = append(ti.interruptRerunNodes, t.nodeKey)
-		}
+		ti.addTimedOut(canceledTasks)
 	} else {
+		// A graceful stop covers the whole batch, including any explicit
+		// after breakpoints already recorded for these same tasks.
+		ti.interruptAfterNodes = ti.interruptAfterNodes[:0]
 		for _, t := range completedTasks {
 			ti.interruptAfterNodes = append(ti.interruptAfterNodes, t.nodeKey)
 		}
@@ -495,16 +563,18 @@ func (r *runner) resolveInterruptCompletedTasks(tempInfo *interruptTempInfo, com
 			if info := isSubGraphInterrupt(completedTask.err); info != nil {
 				tempInfo.subGraphInterrupts[completedTask.nodeKey] = info
 				tempInfo.appendSignal(info.signal)
+				if r.options.localInterrupts && hasNestedBreakpoint(info.Info) {
+					tempInfo.subGraphBreakpoint = true
+				}
 				continue
 			}
 
 			ire := &core.InterruptSignal{}
 			if errors.As(completedTask.err, &ire) {
-				tempInfo.interruptTaskNodes[completedTask.nodeKey] = struct{}{}
 				// A downstream node can observe an interrupt while consuming a
 				// stream produced by an earlier node. Rerun the addressed node.
 				rerunNodeKey := r.interruptOriginNodeKey(completedTask, ire.Address)
-				tempInfo.interruptRerunNodes = appendIfNotExist(tempInfo.interruptRerunNodes, rerunNodeKey)
+				tempInfo.addRerun(rerunNodeKey, completedTask)
 				if ire.Info != nil {
 					tempInfo.interruptRerunExtra[rerunNodeKey] = ire.InterruptInfo.Info
 				}
@@ -558,6 +628,16 @@ func getHitKey(tasks []*task, keys []string) []string {
 	return ret
 }
 
+func (r *runner) interruptContextError(ctx context.Context) error {
+	if !r.options.localInterrupts {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return newGraphRunError(fmt.Errorf("context has been canceled: %w", err))
+	}
+	return nil
+}
+
 func (r *runner) handleInterrupt(
 	ctx context.Context,
 	tempInfo *interruptTempInfo,
@@ -568,11 +648,14 @@ func (r *runner) handleInterrupt(
 	checkPointID *string,
 	publishSubGraphCheckpoint func(*subGraphInterruptError),
 ) error {
-	cp := &checkpoint{
-		Channels:       channels,
-		Inputs:         make(map[string]any),
-		SkipPreHandler: map[string]bool{},
+	if err := r.interruptContextError(ctx); err != nil {
+		return err
 	}
+	cp := tempInfo.restored
+	if cp == nil {
+		cp = &checkpoint{Inputs: make(map[string]any), SkipPreHandler: make(map[string]bool)}
+	}
+	cp.Channels = channels
 	if r.runCtx != nil {
 		// current graph has enable state
 		if state, ok := ctx.Value(stateKey{}).(*internalState); ok {
@@ -602,14 +685,51 @@ func (r *runner) handleInterrupt(
 		return fmt.Errorf("failed to interrupt: %w", err)
 	}
 
+	if tempInfo.restored != nil {
+		restorePendingInfo(cp, intInfo)
+		restorePendingSignals(cp, is, nil)
+	} else if len(tempInfo.timedOut) > 0 {
+		var previous checkpoint
+		if err = r.checkPointer.snapshotSerializer(ctx).Unmarshal(tempInfo.previousWaits, &previous); err != nil {
+			return fmt.Errorf("restore interrupt state: %w", err)
+		}
+		restorePendingSignals(&previous, is, tempInfo.timedOut)
+	}
 	cp.InterruptID2Addr, cp.InterruptID2State = core.SignalToPersistenceMaps(is)
 
 	for _, t := range nextTasks {
 		cp.Inputs[t.nodeKey] = t.input
 	}
+	if tempInfo.hasWaitingNodes() {
+		cp.SubGraphs = make(map[string]*checkpoint)
+		for key, sub := range tempInfo.subGraphInterrupts {
+			cp.RerunNodes = append(cp.RerunNodes, key)
+			cp.SkipPreHandler[key] = true
+			cp.SubGraphs[key] = sub.CheckPoint
+			intInfo.SubGraphs[key] = sub.Info
+		}
+		cp.RerunNodes = append(cp.RerunNodes, tempInfo.interruptRerunNodes...)
+		for key, input := range tempInfo.rerunInputs {
+			if input != nil {
+				cp.Inputs[key] = input
+			}
+		}
+		if err = r.validateCheckpointIntegrity(cp); err != nil {
+			return fmt.Errorf("invalid checkpoint: %w", err)
+		}
+	}
 	err = r.checkPointer.convertCheckPoint(cp, isStream, is)
 	if err != nil {
 		return fmt.Errorf("failed to convert checkpoint: %w", err)
+	}
+	if !isSubGraph && checkPointID != nil {
+		if err = r.checkPointer.set(ctx, *checkPointID, cp); err != nil {
+			return fmt.Errorf("failed to set checkpoint: %w, checkPointID: %s", err, *checkPointID)
+		}
+	}
+	// The store may finish writing even if the context was canceled during Set.
+	if err = r.interruptContextError(ctx); err != nil {
+		return err
 	}
 	if isSubGraph {
 		subGraphInterrupt := &subGraphInterruptError{
@@ -621,15 +741,41 @@ func (r *runner) handleInterrupt(
 			publishSubGraphCheckpoint(subGraphInterrupt)
 		}
 		return subGraphInterrupt
-	} else if checkPointID != nil {
-		err := r.checkPointer.set(ctx, *checkPointID, cp)
-		if err != nil {
-			return fmt.Errorf("failed to set checkpoint: %w, checkPointID: %s", err, *checkPointID)
-		}
 	}
 
 	intInfo.InterruptContexts = core.ToInterruptContexts(is, nil)
 	return &interruptError{Info: intInfo}
+}
+
+// Before dispatch all waits are pending. After dispatch only timed-out nodes
+// lack a result that can replace or clear their previous interrupt state.
+func restorePendingSignals(cp *checkpoint, is *core.InterruptSignal, timedOut map[string]bool) {
+	n := len(is.Address)
+	for id, addr := range cp.InterruptID2Addr {
+		if timedOut != nil {
+			if len(addr) <= n || !addr[:n].Equals(is.Address) || addr[n].Type != AddressSegmentNode || !timedOut[addr[n].ID] {
+				continue
+			}
+		} else if addr.Equals(is.Address) {
+			is.ID, is.InterruptState = id, cp.InterruptID2State[id]
+			continue
+		}
+		is.Subs = append(is.Subs, &core.InterruptSignal{
+			ID: id, Address: addr, InterruptState: cp.InterruptID2State[id],
+		})
+	}
+}
+
+func restorePendingInfo(cp *checkpoint, info *InterruptInfo) {
+	for _, key := range cp.RerunNodes {
+		if sub := cp.SubGraphs[key]; sub != nil {
+			nested := &InterruptInfo{State: sub.State, SubGraphs: make(map[string]*InterruptInfo)}
+			restorePendingInfo(sub, nested)
+			info.SubGraphs[key] = nested
+		} else {
+			info.RerunNodes = append(info.RerunNodes, key)
+		}
+	}
 }
 
 // deepCopyState creates a deep copy of the state using serialization
@@ -659,141 +805,25 @@ func deepCopyState(state any) (any, error) {
 	return reflect.ValueOf(newStatePtr).Elem().Interface(), nil
 }
 
-func (r *runner) handleInterruptWithSubGraphAndRerunNodes(
-	ctx context.Context,
-	tempInfo *interruptTempInfo,
-	completeTasks []*task,
-	checkPointID *string,
-	isSubGraph bool,
-	cm *channelManager,
-	isStream bool,
-	publishSubGraphCheckpoint func(*subGraphInterruptError),
-) error {
-	var rerunTasks, subgraphTasks, otherTasks []*task
-	skipPreHandler := map[string]bool{}
-	for _, t := range completeTasks {
-		if _, ok := tempInfo.subGraphInterrupts[t.nodeKey]; ok {
-			subgraphTasks = append(subgraphTasks, t)
-			skipPreHandler[t.nodeKey] = true // subgraph won't run pre-handler again, but rerun nodes will
-			continue
-		}
-		if _, ok := tempInfo.interruptTaskNodes[t.nodeKey]; ok {
-			for _, key := range tempInfo.interruptRerunNodes {
-				if key == t.nodeKey {
-					rerunTasks = append(rerunTasks, t)
-					break
-				}
-			}
-			continue
-		}
-		rerun := false
-		for _, key := range tempInfo.interruptRerunNodes {
-			if key == t.nodeKey {
-				rerunTasks = append(rerunTasks, t)
-				rerun = true
-				break
-			}
-		}
-		if !rerun {
-			otherTasks = append(otherTasks, t)
-		}
-	}
-
-	// forward completed tasks
-	toValue, controls, err := r.resolveCompletedTasks(ctx, otherTasks, isStream, cm)
+func (r *runner) forwardCompletedTasks(ctx context.Context, completed []*task, cm *channelManager) error {
+	values, controls, err := r.resolveCompletedTasks(ctx, completed, cm.isStream, cm)
 	if err != nil {
-		return fmt.Errorf("failed to resolve completed tasks in interrupt: %w", err)
+		return err
 	}
-	err = cm.updateValues(ctx, toValue)
-	if err != nil {
-		return fmt.Errorf("failed to update values in interrupt: %w", err)
+	if err = cm.updateValues(ctx, values); err != nil {
+		return fmt.Errorf("update channel fail: %w", err)
 	}
-	err = cm.updateDependencies(ctx, controls)
-	if err != nil {
-		return fmt.Errorf("failed to update dependencies in interrupt: %w", err)
+	if err = cm.updateDependencies(ctx, controls); err != nil {
+		return fmt.Errorf("update channel fail: %w", err)
 	}
-
-	cp := &checkpoint{
-		Channels:       cm.channels,
-		Inputs:         make(map[string]any),
-		SkipPreHandler: skipPreHandler,
-		SubGraphs:      make(map[string]*checkpoint),
-	}
-	if r.runCtx != nil {
-		// current graph has enable state
-		if state, ok := ctx.Value(stateKey{}).(*internalState); ok {
-			state.mu.Lock()
-			copiedState, err_ := deepCopyState(state.state)
-			state.mu.Unlock()
-			if err_ != nil {
-				return fmt.Errorf("failed to copy state: %w", err_)
-			}
-			cp.State = copiedState
-		}
-	}
-
-	intInfo := &InterruptInfo{
-		State:           cp.State,
-		BeforeNodes:     tempInfo.interruptBeforeNodes,
-		AfterNodes:      tempInfo.interruptAfterNodes,
-		RerunNodes:      tempInfo.interruptRerunNodes,
-		RerunNodesExtra: tempInfo.interruptRerunExtra,
-		SubGraphs:       make(map[string]*InterruptInfo),
-	}
-
-	info := cp.State
-
-	is, err := core.Interrupt(ctx, info, nil, tempInfo.signals)
-	if err != nil {
-		return fmt.Errorf("failed to interrupt: %w", err)
-	}
-
-	cp.InterruptID2Addr, cp.InterruptID2State = core.SignalToPersistenceMaps(is)
-
-	for _, t := range subgraphTasks {
-		cp.RerunNodes = append(cp.RerunNodes, t.nodeKey)
-		cp.SubGraphs[t.nodeKey] = tempInfo.subGraphInterrupts[t.nodeKey].CheckPoint
-		intInfo.SubGraphs[t.nodeKey] = tempInfo.subGraphInterrupts[t.nodeKey].Info
-	}
-	cp.RerunNodes = append(cp.RerunNodes, tempInfo.interruptRerunNodes...)
-	for _, t := range rerunTasks {
-		if t.originalInput != nil {
-			cp.Inputs[t.nodeKey] = t.originalInput
-		}
-	}
-	if err = r.validateCheckpointIntegrity(cp); err != nil {
-		return fmt.Errorf("invalid checkpoint: %w", err)
-	}
-	err = r.checkPointer.convertCheckPoint(cp, isStream, is)
-	if err != nil {
-		return fmt.Errorf("failed to convert checkpoint: %w", err)
-	}
-	if isSubGraph {
-		subGraphInterrupt := &subGraphInterruptError{
-			Info:       intInfo,
-			CheckPoint: cp,
-			signal:     is,
-		}
-		if publishSubGraphCheckpoint != nil {
-			publishSubGraphCheckpoint(subGraphInterrupt)
-		}
-		return subGraphInterrupt
-	} else if checkPointID != nil {
-		err = r.checkPointer.set(ctx, *checkPointID, cp)
-		if err != nil {
-			return fmt.Errorf("failed to set checkpoint: %w, checkPointID: %s", err, *checkPointID)
-		}
-	}
-	intInfo.InterruptContexts = core.ToInterruptContexts(is, nil)
-	return &interruptError{Info: intInfo}
+	return nil
 }
 
-func (r *runner) calculateNextTasks(ctx context.Context, completedTasks []*task, isStream bool, cm *channelManager, optMap map[string][]any) ([]*task, any, bool, error) {
-	writeChannelValues, controls, err := r.resolveCompletedTasks(ctx, completedTasks, isStream, cm)
-	if err != nil {
+func (r *runner) calculateNextTasks(ctx context.Context, completedTasks []*task, cm *channelManager, optMap map[string][]any) ([]*task, any, bool, error) {
+	if err := r.forwardCompletedTasks(ctx, completedTasks, cm); err != nil {
 		return nil, nil, false, err
 	}
-	nodeMap, err := cm.updateAndGet(ctx, writeChannelValues, controls)
+	nodeMap, err := cm.getFromReadyChannels(r.options.localInterrupts)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("failed to update and get channels: %w", err)
 	}
