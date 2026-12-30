@@ -70,6 +70,29 @@ func TestStateCompatConversions_V080(t *testing.T) {
 	})
 }
 
+func TestDirectToolCallCheckpoint(t *testing.T) {
+	type legacyState struct {
+		HasReturnDirectly        bool
+		ReturnDirectlyToolCallID string
+	}
+	decode := func(state any) *State {
+		t.Helper()
+		var buf bytes.Buffer
+		require.NoError(t, gob.NewEncoder(&buf).Encode(state))
+		var restored State
+		require.NoError(t, gob.NewDecoder(&buf).Decode(&restored))
+		return &restored
+	}
+	require.False(t, decode(legacyState{}).directToolCall().matches("", 1))
+	require.True(t, decode(legacyState{ReturnDirectlyToolCallID: "call"}).directToolCall().matches("call", 2))
+	require.True(t, decode(legacyState{HasReturnDirectly: true}).directToolCall().matches("", 1))
+	state := &State{}
+	state.setDirectToolCall("", 2)
+	restored := decode(state)
+	require.False(t, restored.directToolCall().matches("", 1))
+	require.True(t, restored.directToolCall().matches("", 2))
+}
+
 func TestStateGetToolGenActions(t *testing.T) {
 	st := &State{
 		ToolGenActions: map[string]*AgentAction{

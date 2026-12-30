@@ -1157,3 +1157,64 @@ func TestSupervisorContainerUnifiedTracingOnResume(t *testing.T) {
 	assert.True(t, foundInnerSupervisorWithParent,
 		"Inner agents should have parent trace from Supervisor container during Resume. Got: %v", resumeParentTraceIDs)
 }
+
+func TestSupervisorTransferWithMissingCallID(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, id := range []string{"", "transfer_1"} {
+			t.Run(fmt.Sprintf("stream=%v/id=%q", stream, id), func(t *testing.T) {
+				ctx := context.Background()
+				ctrl := gomock.NewController(t)
+				m := mockModel.NewMockToolCallingChatModel(ctrl)
+				m.EXPECT().WithTools(gomock.Any()).Return(m, nil).AnyTimes()
+				transfer := schema.AssistantMessage("", []schema.ToolCall{{
+					ID: id, Type: "function", Function: schema.FunctionCall{
+						Name: adk.TransferToAgentToolName, Arguments: `{"agent_name":"Worker"}`,
+					},
+				}})
+				for _, msg := range []*schema.Message{transfer, schema.AssistantMessage("done", nil)} {
+					if stream {
+						m.EXPECT().Stream(gomock.Any(), gomock.Any(), gomock.Any()).
+							Return(schema.StreamReaderFromArray([]*schema.Message{msg}), nil)
+					} else {
+						m.EXPECT().Generate(gomock.Any(), gomock.Any(), gomock.Any()).Return(msg, nil)
+					}
+				}
+				parent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{Name: "Supervisor", Model: m})
+				assert.NoError(t, err)
+				worker := mockAdk.NewMockAgent(ctrl)
+				worker.EXPECT().Name(gomock.Any()).Return("Worker").AnyTimes()
+				worker.EXPECT().Description(gomock.Any()).Return("Worker").AnyTimes()
+				results, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
+				gen.Send(adk.EventFromMessage(schema.AssistantMessage("worker result", nil), nil, schema.Assistant, ""))
+				gen.Close()
+				worker.EXPECT().Run(gomock.Any(), gomock.Any(), gomock.Any()).Return(results)
+				agent, err := New(ctx, &Config{Supervisor: parent, SubAgents: []adk.Agent{worker}})
+				assert.NoError(t, err)
+
+				iter := adk.NewRunner(ctx, adk.RunnerConfig{Agent: agent, EnableStreaming: stream}).Query(ctx, "delegate")
+				var steps []string
+				for {
+					event, ok := iter.Next()
+					if !ok {
+						break
+					}
+					if !assert.NoError(t, event.Err) || event.Output == nil || event.Output.MessageOutput == nil {
+						continue
+					}
+					msg, err := event.Output.MessageOutput.GetMessage()
+					assert.NoError(t, err)
+					if event.Action != nil && event.Action.TransferToAgent != nil {
+						steps = append(steps, event.Action.TransferToAgent.DestAgentName)
+						if event.AgentName == "Supervisor" {
+							assert.Equal(t, id, msg.ToolCallID)
+						}
+					} else if msg.Content != "" {
+						steps = append(steps, msg.Content)
+					}
+				}
+				assert.Equal(t, []string{"Worker", "worker result", "Supervisor", "done"}, steps)
+				assert.Equal(t, id, transfer.ToolCalls[0].ID)
+			})
+		}
+	}
+}

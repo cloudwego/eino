@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
@@ -220,4 +221,219 @@ func TestSetToolReturnDirectlyToolError(t *testing.T) {
 	}
 	require.ErrorIs(t, finalErr, failure)
 	require.Equal(t, 1, mdl.calls)
+}
+
+func TestReturnDirectlyWithoutCallIDs(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, mode := range []string{"none", "static", "first", "both"} {
+			t.Run(fmt.Sprintf("stream=%v/%s", stream, mode), func(t *testing.T) {
+				t.Run("Message", func(t *testing.T) {
+					calls := schema.AssistantMessage("", []schema.ToolCall{
+						{Function: schema.FunctionCall{Name: "dynamic", Arguments: "first"}},
+						{Function: schema.FunctionCall{Name: "dynamic", Arguments: "second"}},
+					})
+					testDirectWithoutIDs(t, stream, mode, calls, schema.AssistantMessage("continued", nil))
+					require.Empty(t, calls.ToolCalls[0].ID)
+					require.Empty(t, calls.ToolCalls[1].ID)
+				})
+				t.Run("AgenticMessage", func(t *testing.T) {
+					calls := agenticToolCallMsg("dynamic", "", "first")
+					calls.ContentBlocks = append(calls.ContentBlocks,
+						schema.NewContentBlock(&schema.AssistantGenText{Text: "between calls"}),
+						agenticToolCallMsg("dynamic", "", "second").ContentBlocks[0])
+					testDirectWithoutIDs(t, stream, mode, calls, &schema.AgenticMessage{Role: schema.AgenticRoleTypeAssistant})
+					require.Empty(t, calls.ContentBlocks[0].FunctionToolCall.CallID)
+					require.Empty(t, calls.ContentBlocks[2].FunctionToolCall.CallID)
+				})
+			})
+		}
+	}
+}
+
+func testDirectWithoutIDs[M MessageType](t *testing.T, stream bool, mode string, calls, final M) {
+	// Force the second call to request direct return before the first. Both
+	// calls have the same name and the model omitted both call IDs.
+	second := make(chan struct{})
+	d := &dynamicDirectTool{run: func(ctx context.Context, arg string) (string, error) {
+		if arg == "second" {
+			defer close(second)
+		} else {
+			select {
+			case <-second:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		if id := compose.GetToolCallID(ctx); id != "" {
+			return "", fmt.Errorf("unexpected tool ID %q", id)
+		}
+		if mode == "both" || (arg == "first" && (mode == "first" || mode == "static")) {
+			return arg, SetToolReturnDirectly(ctx)
+		}
+		return arg, nil
+	}}
+	conf := ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: []tool.BaseTool{d}}}
+	if mode == "static" {
+		conf.ReturnDirectly = map[string]bool{"dynamic": true}
+	}
+	in := &TypedAgentInput[M]{EnableStreaming: stream}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx, _ = initTypedRunCtx(ctx, "test", in)
+	mdl := &dynamicDirectModel[M]{responses: []M{calls, final}}
+	agent, err := NewTypedChatModelAgent(ctx, &TypedChatModelAgentConfig[M]{
+		Name: "test", Model: mdl, ToolsConfig: conf, OutputKey: "answer",
+	})
+	require.NoError(t, err)
+	it := agent.Run(ctx, in)
+	var results []string
+	for {
+		e, ok := it.Next()
+		if !ok {
+			break
+		}
+		require.NoError(t, e.Err)
+		if e.Output == nil || e.Output.MessageOutput == nil {
+			continue
+		}
+		msg, err := e.Output.MessageOutput.GetMessage()
+		require.NoError(t, err)
+		switch m := any(msg).(type) {
+		case *schema.Message:
+			if m.Role == schema.Tool {
+				require.Empty(t, m.ToolCallID)
+				results = append(results, m.Content)
+			}
+		case *schema.AgenticMessage:
+			if name, id := extractToolIdentifiers(m); name != "" {
+				require.Empty(t, id)
+				results = append(results, m.ContentBlocks[0].FunctionToolResult.Content[0].Text.Text)
+			}
+		}
+	}
+	require.ElementsMatch(t, []string{"first", "second"}, results)
+	if mode == "none" {
+		require.Equal(t, 2, mdl.calls)
+		return
+	}
+	require.Equal(t, 1, mdl.calls)
+	want := "second"
+	if mode == "first" {
+		want = "first"
+	}
+	require.Equal(t, want, results[1])
+	if _, ok := any(calls).(*schema.Message); ok {
+		require.Equal(t, want, GetSessionValues(ctx)["answer"])
+	}
+}
+
+func TestParallelToolActionsWithoutCallIDs(t *testing.T) {
+	// Both actions must be queued before either of the two calls returns.
+	first, second := make(chan struct{}), make(chan struct{})
+	d := &dynamicDirectTool{run: func(ctx context.Context, arg string) (string, error) {
+		if arg == "second" {
+			select {
+			case <-first:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		err := SendToolGenAction(ctx, "dynamic", &AgentAction{CustomizedAction: arg})
+		if arg == "first" {
+			close(first)
+			select {
+			case <-second:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		} else {
+			close(second)
+		}
+		return arg, err
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mdl := &dynamicDirectModel[Message]{responses: []Message{schema.AssistantMessage("", []schema.ToolCall{
+		{Function: schema.FunctionCall{Name: "dynamic", Arguments: "first"}},
+		{Function: schema.FunctionCall{Name: "dynamic", Arguments: "second"}},
+	})}}
+	agent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+		Name: "test", Model: mdl, ToolsConfig: ToolsConfig{
+			ToolsNodeConfig: compose.ToolsNodeConfig{Tools: []tool.BaseTool{d}},
+			ReturnDirectly:  map[string]bool{"dynamic": true},
+		},
+	})
+	require.NoError(t, err)
+	stateIDs := map[string]string{}
+	it := agent.Run(ctx, &AgentInput{}, WithAfterToolCallsHook(func(ctx context.Context) error {
+		return compose.ProcessState(ctx, func(_ context.Context, st *State) error {
+			for _, msg := range st.Messages {
+				if msg.Role == schema.Tool {
+					stateIDs[msg.Content] = GetMessageID(msg)
+				}
+			}
+			return nil
+		})
+	}))
+	eventIDs := map[string]string{}
+	var actions []any
+	for {
+		e, ok := it.Next()
+		if !ok {
+			break
+		}
+		require.NoError(t, e.Err)
+		if e.Output != nil && e.Output.MessageOutput != nil && e.Output.MessageOutput.Role == schema.Tool {
+			msg := e.Output.MessageOutput.Message
+			eventIDs[msg.Content] = GetMessageID(msg)
+			if e.Action != nil {
+				actions = append(actions, e.Action.CustomizedAction)
+			}
+		}
+	}
+	require.Equal(t, []any{"first", "second"}, actions)
+	require.Len(t, eventIDs, 2)
+	require.Equal(t, eventIDs, stateIDs)
+}
+
+func TestDirectToolCallMixedIDs(t *testing.T) {
+	for _, directID := range []string{"", "named"} {
+		t.Run(fmt.Sprintf("selected=%q", directID), func(t *testing.T) {
+			calls := schema.AssistantMessage("", []schema.ToolCall{
+				{Function: schema.FunctionCall{Name: "ordinary", Arguments: "other"}},
+				{ID: directID, Function: schema.FunctionCall{Name: "selected", Arguments: "answer"}},
+				{ID: "later", Function: schema.FunctionCall{Name: "dynamic", Arguments: `"direct"`}},
+			})
+			mdl := &dynamicDirectModel[Message]{responses: []Message{calls}}
+			in := &AgentInput{}
+			ctx, _ := initRunCtx(context.Background(), "test", in)
+			agent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+				Name: "test", Model: mdl, OutputKey: "answer", ToolsConfig: ToolsConfig{
+					ToolsNodeConfig: compose.ToolsNodeConfig{
+						ExecuteSequentially: true,
+						Tools:               []tool.BaseTool{&agenticEchoTool{name: "ordinary"}, &agenticEchoTool{name: "selected"}, &dynamicDirectTool{}},
+					},
+					ReturnDirectly: map[string]bool{"selected": true},
+				},
+			})
+			require.NoError(t, err)
+			it := agent.Run(ctx, in)
+			var names, ids []string
+			for {
+				e, ok := it.Next()
+				if !ok {
+					break
+				}
+				require.NoError(t, e.Err)
+				if e.Output != nil && e.Output.MessageOutput != nil && e.Output.MessageOutput.Role == schema.Tool {
+					msg := e.Output.MessageOutput.Message
+					names = append(names, msg.ToolName)
+					ids = append(ids, msg.ToolCallID)
+				}
+			}
+			require.Equal(t, []string{"ordinary", "dynamic", "selected"}, names)
+			require.Equal(t, []string{"", "later", directID}, ids)
+			require.Equal(t, "echo:answer", GetSessionValues(ctx)["answer"])
+		})
+	}
 }

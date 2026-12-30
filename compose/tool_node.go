@@ -1084,7 +1084,7 @@ func sequentialRunToolCall(ctx context.Context,
 		if tasks[i].executed {
 			continue
 		}
-		run(ctx, &tasks[i], opts...)
+		run(core.WithToolCallPosition(ctx, tasks[i].callID, i+1), &tasks[i], opts...)
 	}
 }
 
@@ -1093,7 +1093,7 @@ func parallelRunToolCall(ctx context.Context,
 	tasks []toolCallTask, opts ...tool.Option) {
 
 	if len(tasks) == 1 {
-		run(ctx, &tasks[0], opts...)
+		run(core.WithToolCallPosition(ctx, tasks[0].callID, 1), &tasks[0], opts...)
 		return
 	}
 
@@ -1112,11 +1112,11 @@ func parallelRunToolCall(ctx context.Context,
 				}
 			}()
 			run(ctx_, t, opts...)
-		}(ctx, &tasks[i], opts...)
+		}(core.WithToolCallPosition(ctx, tasks[i].callID, i+1), &tasks[i], opts...)
 	}
 
 	if !tasks[0].executed {
-		run(ctx, &tasks[0], opts...)
+		run(core.WithToolCallPosition(ctx, tasks[0].callID, 1), &tasks[0], opts...)
 	}
 
 	wg.Wait()
