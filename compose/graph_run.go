@@ -160,7 +160,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 		// in subgraph, try to load checkpoint from ctx
 		initialized = true
 
-		if err = r.validateCheckpointIntegrity(cp); err != nil {
+		if err = r.validateCheckpointIntegrity(ctx, cp); err != nil {
 			return nil, newGraphRunError(fmt.Errorf("invalid checkpoint: %w", err))
 		}
 		ctx, err = r.restoreCheckPointState(ctx, *path, getStateModifier(ctx), cp, isStream, cm)
@@ -184,7 +184,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 			// load checkpoint from store
 			initialized = true
 
-			if err = r.validateCheckpointIntegrity(cp); err != nil {
+			if err = r.validateCheckpointIntegrity(ctx, cp); err != nil {
 				return nil, newGraphRunError(fmt.Errorf("invalid checkpoint: %w", err))
 			}
 			ctx = setStateModifier(ctx, stateModifier)
@@ -760,8 +760,14 @@ func (r *runner) handleInterruptWithSubGraphAndRerunNodes(
 		if t.originalInput != nil {
 			cp.Inputs[t.nodeKey] = t.originalInput
 		}
+		if t.preHandlerInterruptID != "" {
+			if cp.PreHandlerInterrupts == nil {
+				cp.PreHandlerInterrupts = make(map[string]string)
+			}
+			cp.PreHandlerInterrupts[t.nodeKey] = t.preHandlerInterruptID
+		}
 	}
-	if err = r.validateCheckpointIntegrity(cp); err != nil {
+	if err = r.validateCheckpointIntegrity(ctx, cp); err != nil {
 		return fmt.Errorf("invalid checkpoint: %w", err)
 	}
 	err = r.checkPointer.convertCheckPoint(cp, isStream, is)
@@ -921,7 +927,7 @@ func (r *runner) restoreTasks(
 	return ret, nil
 }
 
-func (r *runner) validateCheckpointIntegrity(cp *checkpoint) error {
+func (r *runner) validateCheckpointIntegrity(ctx context.Context, cp *checkpoint) error {
 	for _, key := range cp.RerunNodes {
 		call, ok := r.chanSubscribeTo[key]
 		if !ok || !isSubGraphCall(call) {
@@ -933,9 +939,12 @@ func (r *runner) validateCheckpointIntegrity(cp *checkpoint) error {
 		if _, hasInput := cp.Inputs[key]; hasInput {
 			continue
 		}
+		if call.preProcessor != nil && !cp.SkipPreHandler[key] && cp.hasPreHandlerInterrupt(ctx, key) {
+			continue
+		}
 		return fmt.Errorf("subgraph node %q is marked for rerun without a nested checkpoint or persisted input", key)
 	}
-	return nil
+	return cp.validatePreHandlerInterrupts(cp, nil)
 }
 
 func isSubGraphCall(call *chanCall) bool {

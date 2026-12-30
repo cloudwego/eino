@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -99,6 +100,23 @@ func WrapInterruptAndRerunIfNeeded(ctx context.Context, step AddressSegment, err
 	return fmt.Errorf("failed to wrap error as addressed InterruptAndRerun: %w", err)
 }
 
+type preHandlerInterruptsKey struct{}
+
+type preHandlerInterrupts struct {
+	ids sync.Map // IDs created in this invocation, possibly by concurrent handlers
+}
+
+func (p *preHandlerInterrupts) matchingID(ctx context.Context, err error) string {
+	var signal *core.InterruptSignal
+	if p == nil || !errors.As(err, &signal) || !signal.IsRootCause || !signal.Address.Equals(GetCurrentAddress(ctx)) {
+		return ""
+	}
+	if _, ok := p.ids.Load(signal.ID); ok {
+		return signal.ID
+	}
+	return ""
+}
+
 // Interrupt creates a special error that signals the execution engine to interrupt
 // the current run at the component's specific address and save a checkpoint.
 //
@@ -108,12 +126,7 @@ func WrapInterruptAndRerunIfNeeded(ctx context.Context, step AddressSegment, err
 //   - info: User-facing information about the interrupt. This is not persisted but is exposed to the
 //     calling application via the InterruptCtx to provide context (e.g., a reason for the pause).
 func Interrupt(ctx context.Context, info any) error {
-	is, err := core.Interrupt(ctx, info, nil, nil)
-	if err != nil {
-		return err
-	}
-
-	return is
+	return StatefulInterrupt(ctx, info, nil)
 }
 
 // StatefulInterrupt creates a special error that signals the execution engine to interrupt
@@ -132,7 +145,9 @@ func StatefulInterrupt(ctx context.Context, info any, state any) error {
 	if err != nil {
 		return err
 	}
-
+	if issued, ok := ctx.Value(preHandlerInterruptsKey{}).(*preHandlerInterrupts); ok {
+		issued.ids.Store(is.ID, struct{}{})
+	}
 	return is
 }
 

@@ -114,8 +114,59 @@ type checkpoint struct {
 
 	SubGraphs map[string]*checkpoint
 
+	// Subgraph node key to interrupt ID when its pre-handler stopped
+	// before the child could create a checkpoint.
+	PreHandlerInterrupts map[string]string
+
 	InterruptID2Addr  map[string]Address
 	InterruptID2State map[string]core.InterruptState
+}
+
+func (cp *checkpoint) hasPreHandlerInterrupt(ctx context.Context, nodeKey string) bool {
+	id := cp.PreHandlerInterrupts[nodeKey]
+	if id == "" {
+		return false
+	}
+	addr := cp.InterruptID2Addr[id]
+	_, recorded := cp.InterruptID2State[id]
+	parent := GetCurrentAddress(ctx)
+	node := AddressSegment{Type: AddressSegmentNode, ID: nodeKey}
+	return recorded && len(addr) == len(parent)+1 && addr[len(parent)] == node && addr[:len(parent)].Equals(parent)
+}
+
+// Resume selects state by address and also targets ancestors of a resumed
+// component. A late signal from another branch must not approve a new
+// pre-handler at the same address. Only the outer graph sees all branches.
+func (cp *checkpoint) validatePreHandlerInterrupts(root *checkpoint, late map[string]Address) error {
+	for key, id := range cp.PreHandlerInterrupts {
+		addr := cp.InterruptID2Addr[id]
+		_, recorded := root.InterruptID2State[id]
+		if !recorded || len(addr) == 0 || !addr.Equals(root.InterruptID2Addr[id]) {
+			return fmt.Errorf("subgraph node %q has no matching pre-handler interrupt", key)
+		}
+		conflicts := func(otherID string, other Address) bool {
+			return otherID != id && len(other) >= len(addr) && other[:len(addr)].Equals(addr)
+		}
+		for otherID, other := range late {
+			if conflicts(otherID, other) {
+				return fmt.Errorf("subgraph node %q has conflicting interrupts in stream at %s", key, addr)
+			}
+		}
+		for otherID, other := range root.InterruptID2Addr {
+			if conflicts(otherID, other) {
+				return fmt.Errorf("subgraph node %q has conflicting interrupts at %s", key, addr)
+			}
+		}
+	}
+	for _, child := range cp.SubGraphs {
+		if child == nil {
+			continue
+		}
+		if err := child.validatePreHandlerInterrupts(root, late); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type stateModifierKey struct{}
@@ -347,13 +398,13 @@ func (c *checkPointer) convertCheckPoint(
 			return c.sc.convertOutputs(isStream, m, handleStreamError)
 		})
 		if err != nil {
-			return err
+			return cp.streamConversionError(err)
 		}
 	}
 
 	err = c.sc.convertInputs(isStream, cp.Inputs, handleStreamError)
 	if err != nil {
-		return err
+		return cp.streamConversionError(err)
 	}
 	for nodeKey, input := range toolRerunInputs {
 		cp.Inputs[nodeKey] = input
@@ -362,23 +413,39 @@ func (c *checkPointer) convertCheckPoint(
 	return nil
 }
 
+func (cp *checkpoint) streamConversionError(err error) error {
+	// A copied stream may surface a previous interrupt only now. Forwarding
+	// it as the child's error would hide the current approval from its parent.
+	if late := checkpointInterruptSignal(err); late != nil {
+		addresses, _ := core.SignalToPersistenceMaps(late)
+		if conflict := cp.validatePreHandlerInterrupts(cp, addresses); conflict != nil {
+			return fmt.Errorf("invalid checkpoint: %w", conflict)
+		}
+	}
+	return err
+}
+
+func checkpointInterruptSignal(err error) *core.InterruptSignal {
+	var signal *core.InterruptSignal
+	if errors.As(err, &signal) {
+		return signal
+	}
+	if nested := isSubGraphInterrupt(err); nested != nil {
+		return nested.signal
+	}
+	return nil
+}
+
 func checkpointContainsInterrupt(cp *checkpoint, err error) bool {
 	if cp == nil || err == nil {
 		return false
 	}
-
-	signal := &core.InterruptSignal{}
-	if errors.As(err, &signal) {
-		_, ok := cp.InterruptID2Addr[signal.ID]
-		return ok
+	signal := checkpointInterruptSignal(err)
+	if signal == nil {
+		return false
 	}
-
-	if nested := isSubGraphInterrupt(err); nested != nil && nested.signal != nil {
-		_, ok := cp.InterruptID2Addr[nested.signal.ID]
-		return ok
-	}
-
-	return false
+	_, ok := cp.InterruptID2Addr[signal.ID]
+	return ok
 }
 
 func applyToolStreamCheckpoint(
