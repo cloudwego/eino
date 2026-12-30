@@ -1041,6 +1041,7 @@ func (w *typedStateModelWrapper[M]) wrapGenerateEndpoint(endpoint typedGenerateE
 	{
 		realInner := endpoint
 		endpoint = func(ctx context.Context, input []M, opts ...model.Option) (M, error) {
+			markRetryDispatch[M](ctx)
 			result, err := realInner(ctx, input, opts...)
 			if err != nil {
 				return result, err
@@ -1127,6 +1128,7 @@ func (w *typedStateModelWrapper[M]) wrapStreamEndpoint(endpoint typedStreamEndpo
 	{
 		realInner := endpoint
 		endpoint = func(ctx context.Context, input []M, opts ...model.Option) (*schema.StreamReader[M], error) {
+			markRetryDispatch[M](ctx)
 			reader, err := realInner(ctx, input, opts...)
 			if err != nil {
 				return nil, err
@@ -1312,7 +1314,7 @@ func (w *typedStateModelWrapper[M]) Generate(ctx context.Context, _ []M, opts ..
 	}
 
 	// Re-read State.Messages after Generate completes: when ShouldRetry uses
-	// PersistModifiedInputMessages, applyDecisionForRetry writes modified messages to State.
+	// PersistModifiedInputMessages, the retry wrapper writes the new input to State.
 	// We must pick up those changes before appending the model result.
 	if w.modelRetryConfig != nil && w.modelRetryConfig.ShouldRetry != nil {
 		_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {

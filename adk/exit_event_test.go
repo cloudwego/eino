@@ -100,9 +100,13 @@ func TestTypedSendEventExit(t *testing.T) {
 
 type exitMiddleware[M MessageType] struct {
 	*TypedBaseChatModelAgentMiddleware[M]
-	when   string
-	before int
-	after  int
+	when     string
+	before   int
+	wraps    int
+	after    int
+	messages []M
+	wrapErr  error
+	state    *typedState[M]
 }
 
 func (m *exitMiddleware[M]) send(ctx context.Context, when string) error {
@@ -118,6 +122,34 @@ func (m *exitMiddleware[M]) BeforeModelRewriteState(ctx context.Context, state *
 }
 
 func (m *exitMiddleware[M]) WrapModel(ctx context.Context, inner model.BaseModel[M], _ *TypedModelContext[M]) (model.BaseModel[M], error) {
+	m.wraps++
+	if m.wraps == 2 && (m.when == "retryWrap" || m.when == "retryWrapError") {
+		if err := compose.ProcessState(ctx, func(_ context.Context, st *typedState[M]) error {
+			m.state = st
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if m.wrapErr != nil {
+			// A nested model call is not the parent's retry.
+			child, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
+				Name: "child", Model: &dynamicDirectModel[Message]{responses: []Message{schema.AssistantMessage("helper", nil)}},
+			})
+			if err != nil {
+				return nil, err
+			}
+			iter := child.Run(ctx, &AgentInput{Messages: []Message{schema.UserMessage("summarize")}})
+			for event, ok := iter.Next(); ok; event, ok = iter.Next() {
+				if event.Err != nil {
+					return nil, event.Err
+				}
+			}
+		}
+		if err := m.send(ctx, m.when); err != nil {
+			return nil, err
+		}
+		return inner, m.wrapErr
+	}
 	return inner, m.send(ctx, "wrap")
 }
 
@@ -125,8 +157,9 @@ func (m *exitMiddleware[M]) AfterModelRewriteState(ctx context.Context, state *T
 	return ctx, state, m.send(ctx, "after")
 }
 
-func (m *exitMiddleware[M]) AfterAgent(ctx context.Context, _ *TypedChatModelAgentState[M]) (context.Context, error) {
+func (m *exitMiddleware[M]) AfterAgent(ctx context.Context, state *TypedChatModelAgentState[M]) (context.Context, error) {
 	m.after++
+	m.messages = state.Messages
 	return ctx, nil
 }
 
@@ -283,33 +316,92 @@ func TestSendEventExitDuringOutput(t *testing.T) {
 
 func TestSendEventExitRetryDecision(t *testing.T) {
 	for _, stream := range []bool{false, true} {
-		for _, when := range []string{"decision", "backoff"} {
+		for _, when := range []string{"decision", "backoff", "retryWrap", "retryWrapError", "complete"} {
 			t.Run(fmt.Sprintf("%s/stream=%t", when, stream), func(t *testing.T) {
-				ctx := context.Background()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				verdictRead := make(chan struct{})
 				handler := &exitMiddleware[Message]{when: when}
-				mdl := &dynamicDirectModel[Message]{responses: []Message{schema.AssistantMessage("candidate", nil)}}
+				if when == "retryWrapError" {
+					handler.wrapErr = errors.New("wrapper failed")
+				}
+				mdl := &dynamicDirectModel[Message]{responses: []Message{
+					schema.AssistantMessage("candidate", nil), schema.AssistantMessage("accepted", nil),
+				}}
 				agent, err := NewChatModelAgent(ctx, &ChatModelAgentConfig{
 					Name: "test", Model: mdl, Handlers: []ChatModelAgentMiddleware{handler},
 					ModelRetryConfig: &ModelRetryConfig{
 						MaxRetries: 1,
 						BackoffFunc: func(ctx context.Context, _ int) time.Duration {
+							if stream && when == "backoff" {
+								// Backoff may rely on the consumer seeing the rejection.
+								select {
+								case <-verdictRead:
+								case <-ctx.Done():
+									t.Error("stream verdict blocked on backoff")
+								}
+							}
 							if err := handler.send(ctx, "backoff"); err != nil {
 								t.Error(err)
 							}
 							return 0
 						},
-						ShouldRetry: func(ctx context.Context, _ *RetryContext) *RetryDecision {
+						ShouldRetry: func(ctx context.Context, attempt *RetryContext) *RetryDecision {
+							if attempt.RetryAttempt > 1 {
+								return nil
+							}
 							if err := handler.send(ctx, "decision"); err != nil {
 								t.Error(err)
 							}
-							return &RetryDecision{Retry: true, RewriteError: errors.New("ignored when retrying")}
+							return &RetryDecision{
+								Retry:                        true,
+								RejectReason:                 "invalid reply",
+								RewriteError:                 errors.New("ignored when retrying"),
+								ModifiedInputMessages:        []Message{schema.UserMessage("retry")},
+								PersistModifiedInputMessages: true,
+							}
 						},
 					},
 				})
 				require.NoError(t, err)
-				requireExitLast(t, agent.Run(ctx, &AgentInput{EnableStreaming: stream}))
+				iter := agent.Run(ctx, &AgentInput{
+					Messages: []Message{schema.UserMessage("hello")}, EnableStreaming: stream,
+				})
+				if stream {
+					require.Equal(t, "invalid reply", requireRetryVerdict(t, iter).RejectReason())
+					close(verdictRead)
+				}
+				if handler.wrapErr != nil {
+					requireExitThenError(t, iter, handler.wrapErr)
+					require.Equal(t, 1, mdl.calls)
+					require.NotNil(t, handler.state)
+					require.Len(t, handler.state.Messages, 1)
+					require.Equal(t, "hello", handler.state.Messages[0].Content)
+					return
+				}
+				if when == "complete" {
+					event, ok := iter.Next()
+					require.True(t, ok)
+					require.NoError(t, event.Err)
+					require.Nil(t, event.Action)
+					msg, err := event.Output.MessageOutput.GetMessage()
+					require.NoError(t, err)
+					require.Equal(t, "accepted", msg.Content)
+					_, ok = iter.Next()
+					require.False(t, ok)
+					require.Equal(t, 2, mdl.calls)
+					require.Equal(t, 1, handler.after)
+					require.Len(t, handler.messages, 2)
+					require.Equal(t, "retry", handler.messages[0].Content)
+					require.Equal(t, "accepted", handler.messages[1].Content)
+					return
+				}
+				requireExitLast(t, iter)
 				require.Equal(t, 1, mdl.calls)
 				require.Equal(t, 1, handler.after)
+				require.Len(t, handler.messages, 2)
+				require.Equal(t, "hello", handler.messages[0].Content)
+				require.Equal(t, "candidate", handler.messages[1].Content)
 			})
 		}
 	}
@@ -325,7 +417,12 @@ func TestSendEventExitDuringRetryWait(t *testing.T) {
 		ModelRetryConfig: &ModelRetryConfig{
 			MaxRetries: 1,
 			ShouldRetry: func(context.Context, *RetryContext) *RetryDecision {
-				return &RetryDecision{Retry: true, Backoff: time.Minute}
+				return &RetryDecision{
+					Retry:                        true,
+					Backoff:                      time.Minute,
+					ModifiedInputMessages:        []Message{schema.UserMessage("retry")},
+					PersistModifiedInputMessages: true,
+				}
 			},
 		},
 	})
@@ -342,16 +439,26 @@ func TestSendEventExitDuringRetryWait(t *testing.T) {
 	}).Build()
 	runner := NewRunner(ctx, RunnerConfig{Agent: agent, EnableStreaming: true})
 	iter := runner.Query(ctx, "hello", WithCallbacks(cb))
-	event, ok := iter.Next()
-	require.True(t, ok)
-	require.NoError(t, event.Err)
-	_, err = event.Output.MessageOutput.GetMessage()
-	require.ErrorAs(t, err, new(*WillRetryError))
+	requireRetryVerdict(t, iter)
 	require.NoError(t, handler.send(agentCtx, "waiting"))
 	requireExitLast(t, iter)
 	require.NoError(t, ctx.Err())
 	require.Equal(t, 1, mdl.calls)
 	require.Equal(t, 1, handler.after)
+	require.Len(t, handler.messages, 2)
+	require.Equal(t, "hello", handler.messages[0].Content)
+	require.Equal(t, "candidate", handler.messages[1].Content)
+}
+
+func requireRetryVerdict(t *testing.T, iter *AsyncIterator[*AgentEvent]) *WillRetryError {
+	t.Helper()
+	event, ok := iter.Next()
+	require.True(t, ok)
+	require.NoError(t, event.Err)
+	_, err := event.Output.MessageOutput.GetMessage()
+	var verdict *WillRetryError
+	require.ErrorAs(t, err, &verdict)
+	return verdict
 }
 
 func TestSendEventExitWithInterruptedTool(t *testing.T) {
@@ -524,13 +631,13 @@ func TestSendEventExitWithCustomRetry(t *testing.T) {
 
 func TestSendEventExitPreservesModelError(t *testing.T) {
 	for _, stream := range []bool{false, true} {
-		for _, hook := range []string{"legacyBackoff", "backoff", "retryWrap", "isRetryAble", "shouldFailover", "getFailoverModel"} {
+		for _, hook := range []string{"legacyBackoff", "backoff", "retryWrap", "retryRewrite", "isRetryAble", "shouldFailover", "getFailoverModel"} {
 			t.Run(fmt.Sprintf("%s/stream=%t", hook, stream), func(t *testing.T) {
 				testExitOnFailure(t, stream, hook, false)
 			})
 		}
 	}
-	for _, hook := range []string{"retryWrap", "isRetryAble", "shouldFailover"} {
+	for _, hook := range []string{"decision", "legacyBackoff", "backoff", "retryWrap", "retryRewrite", "isRetryAble", "shouldFailover", "getFailoverModel"} {
 		t.Run("read/"+hook, func(t *testing.T) { testExitOnFailure(t, true, hook, true) })
 	}
 }
@@ -557,6 +664,7 @@ func testExitOnFailure(t *testing.T, stream bool, hook string, readError bool) {
 			return streamWithMidError([]Message{schema.AssistantMessage("partial", nil)}, modelErr), nil
 		}}
 	}
+	var retryState *typedState[Message]
 	switch hook {
 	case "isRetryAble":
 		cfg.ModelRetryConfig = &ModelRetryConfig{
@@ -570,25 +678,44 @@ func testExitOnFailure(t *testing.T, stream bool, hook string, readError bool) {
 				return 0
 			},
 		}
-	case "retryWrap":
+	case "retryWrap", "retryRewrite":
 		cfg.ModelRetryConfig = &ModelRetryConfig{MaxRetries: 1, BackoffFunc: func(context.Context, int) time.Duration { return 0 }}
+		if hook == "retryRewrite" {
+			cfg.ModelRetryConfig.ShouldRetry = func(context.Context, *RetryContext) *RetryDecision {
+				return &RetryDecision{
+					Retry:                        true,
+					ModifiedInputMessages:        []Message{schema.UserMessage("retry")},
+					PersistModifiedInputMessages: true,
+				}
+			}
+		}
 		cfg.Handlers = []ChatModelAgentMiddleware{&testModelWrapperHandler{fn: func(ctx context.Context, inner model.BaseChatModel, _ *ModelContext) model.BaseChatModel {
 			if calls == 1 {
+				if hook == "retryRewrite" {
+					_ = compose.ProcessState(ctx, func(_ context.Context, st *typedState[Message]) error {
+						retryState = st
+						return nil
+					})
+				}
 				exit(ctx, hook)
 			}
 			return inner
 		}}}
-	case "legacyBackoff", "backoff":
+	case "legacyBackoff", "backoff", "decision":
 		cfg.ModelRetryConfig = &ModelRetryConfig{
 			MaxRetries: 1,
 			BackoffFunc: func(ctx context.Context, _ int) time.Duration {
+				if hook == "decision" {
+					t.Error("started backoff after exit")
+				}
 				exit(ctx, hook)
 				return 0
 			},
 		}
-		if hook == "backoff" {
-			cfg.ModelRetryConfig.ShouldRetry = func(context.Context, *RetryContext) *RetryDecision {
-				return &RetryDecision{Retry: true}
+		if hook != "legacyBackoff" {
+			cfg.ModelRetryConfig.ShouldRetry = func(ctx context.Context, _ *RetryContext) *RetryDecision {
+				exit(ctx, "decision")
+				return &RetryDecision{Retry: true, RejectReason: "bad stream"}
 			}
 		}
 	default:
@@ -606,18 +733,31 @@ func testExitOnFailure(t *testing.T, stream bool, hook string, readError bool) {
 	}
 	agent, err := NewChatModelAgent(ctx, cfg)
 	require.NoError(t, err)
-	iter := agent.Run(ctx, &AgentInput{EnableStreaming: stream})
+	iter := agent.Run(ctx, &AgentInput{Messages: []Message{schema.UserMessage("original")}, EnableStreaming: stream})
 	if readError {
 		partial, ok := iter.Next()
 		require.True(t, ok)
 		require.NoError(t, partial.Err)
 		_, err := partial.Output.MessageOutput.GetMessage()
 		require.ErrorIs(t, err, modelErr)
-		// Only the WrapModel case gets as far as starting a retry.
-		require.Equal(t, hook == "retryWrap", errors.As(err, new(*WillRetryError)))
+		switch hook {
+		case "decision", "backoff":
+			var rejected *WillRetryError
+			require.ErrorAs(t, err, &rejected)
+			require.Equal(t, "bad stream", rejected.RejectReason())
+		case "retryWrap", "retryRewrite", "legacyBackoff", "getFailoverModel":
+			require.ErrorAs(t, err, new(*WillRetryError))
+		default:
+			require.False(t, errors.As(err, new(*WillRetryError)))
+		}
 	}
 	requireExitThenError(t, iter, modelErr)
 	require.Equal(t, 1, calls)
+	if hook == "retryRewrite" {
+		require.NotNil(t, retryState)
+		require.Len(t, retryState.Messages, 1)
+		require.Equal(t, "original", retryState.Messages[0].Content)
+	}
 }
 
 func requireExitThenError(t *testing.T, iter *AsyncIterator[*AgentEvent], modelErr error) {

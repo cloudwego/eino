@@ -369,6 +369,9 @@ func (f *failoverModelWrapper[M]) Stream(ctx context.Context, input []M, opts ..
 			LastErr:           lastErr,
 		}
 
+		// Release readers of the failed stream before the model selector
+		// can wait for the consumer to handle that failure.
+		attempts.finish(true)
 		currentModel, currentInput, err := f.getFailoverModel(ctx, failoverCtx)
 		if err != nil {
 			return nil, err
