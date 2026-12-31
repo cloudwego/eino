@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/cloudwego/eino/internal"
 	"github.com/cloudwego/eino/internal/safe"
 )
 
@@ -193,17 +194,42 @@ type StreamReader[T any] struct {
 //		fmt.Println(chunk)
 //	}
 func (sr *StreamReader[T]) Recv() (T, error) {
+	return sr.recvUntil(nil)
+}
+
+// Checkpoint reads and merge bridges can stop a read at its source, so
+// the owner can close the reader without calling Close concurrently.
+func (sr *StreamReader[T]) recvUntil(done <-chan struct{}) (T, error) {
+	var zero T
+	if done != nil {
+		select {
+		case <-done:
+			return zero, errReadCanceled
+		default:
+		}
+	}
 	switch sr.typ {
 	case readerTypeStream:
-		return sr.st.recv()
+		if done == nil {
+			return sr.st.recv()
+		}
+		select {
+		case <-done:
+			return zero, errReadCanceled
+		case item, ok := <-sr.st.items:
+			if !ok {
+				return zero, io.EOF
+			}
+			return item.chunk, item.err
+		}
 	case readerTypeArray:
 		return sr.ar.recv()
 	case readerTypeMultiStream:
-		return sr.msr.recv()
+		return sr.msr.recvUntil(done)
 	case readerTypeWithConvert:
-		return sr.srw.recv()
+		return sr.srw.recvUntil(done)
 	case readerTypeChild:
-		return sr.csr.recv()
+		return sr.csr.recvUntil(done)
 	default:
 		panic("impossible")
 	}
@@ -309,8 +335,30 @@ func (sr *StreamReader[T]) SetAutomaticClose() {
 	}
 }
 
-func (sr *StreamReader[T]) recvAny() (any, error) {
-	return sr.Recv()
+var errReadCanceled = errors.New("checkpoint read canceled")
+
+func init() {
+	internal.InspectStream = func(reader any) internal.StreamLayout {
+		return reader.(interface{ streamLayout() internal.StreamLayout }).streamLayout()
+	}
+	internal.ReadStream = func(reader any, done <-chan struct{}) (any, error) {
+		return reader.(iStreamReader).recvAny(done)
+	}
+}
+
+func (sr *StreamReader[T]) streamLayout() internal.StreamLayout {
+	switch sr.typ {
+	case readerTypeArray:
+		return internal.StreamLayout{Buffered: len(sr.ar.arr) - sr.ar.index, Selected: -1}
+	case readerTypeMultiStream:
+		return internal.StreamLayout{Slots: len(sr.msr.nonClosed), Selected: sr.msr.selected}
+	default:
+		return internal.StreamLayout{Slots: 1, Selected: -1}
+	}
+}
+
+func (sr *StreamReader[T]) recvAny(done <-chan struct{}) (any, error) {
+	return sr.recvUntil(done)
 }
 
 func (sr *StreamReader[T]) copyAny(n int) []iStreamReader {
@@ -363,7 +411,7 @@ const (
 )
 
 type iStreamReader interface {
-	recvAny() (any, error)
+	recvAny(done <-chan struct{}) (any, error)
 	copyAny(int) []iStreamReader
 	Close()
 	SetAutomaticClose()
@@ -507,6 +555,7 @@ type multiStreamReader[T any] struct {
 	itemsCases []reflect.SelectCase
 
 	nonClosed []int
+	selected  int // Last slot read by a checkpoint collector.
 
 	sourceReaderNames []string
 }
@@ -536,17 +585,39 @@ func newMultiStreamReader[T any](sts []*stream[T]) *multiStreamReader[T] {
 }
 
 func (msr *multiStreamReader[T]) recv() (T, error) {
+	return msr.recvUntil(nil)
+}
+
+func (msr *multiStreamReader[T]) recvUntil(done <-chan struct{}) (T, error) {
 	for len(msr.nonClosed) > 0 {
 		var chosen int
 		var ok bool
-		if len(msr.nonClosed) > maxSelectNum {
+		if done != nil || len(msr.nonClosed) > maxSelectNum {
+			cases := msr.itemsCases
+			if done != nil {
+				cases = make([]reflect.SelectCase, len(msr.nonClosed)+1)
+				for i, idx := range msr.nonClosed {
+					cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(msr.sts[idx].items)}
+				}
+				cases[len(msr.nonClosed)] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(done)}
+			}
 			var recv reflect.Value
-			chosen, recv, ok = reflect.Select(msr.itemsCases)
+			chosen, recv, ok = reflect.Select(cases)
+			if done != nil {
+				if chosen == len(msr.nonClosed) {
+					var zero T
+					return zero, errReadCanceled
+				}
+				chosen = msr.nonClosed[chosen]
+				msr.selected = chosen
+			}
 			if ok {
 				item := recv.Interface().(streamItem[T])
 				return item.chunk, item.err
 			}
-			msr.itemsCases[chosen].Chan = reflect.Value{}
+			if len(msr.itemsCases) != 0 {
+				msr.itemsCases[chosen].Chan = reflect.Value{}
+			}
 		} else {
 			var item *streamItem[T]
 			chosen, item, ok = receiveN(msr.nonClosed, msr.sts)
@@ -696,12 +767,14 @@ func StreamReaderWithConvert[T, D any](sr *StreamReader[T], convert func(T) (D, 
 	return newStreamReaderWithConvert(sr, c, opts...)
 }
 
-func (srw *streamReaderWithConvert[T]) recv() (T, error) {
+func (srw *streamReaderWithConvert[T]) recvUntil(done <-chan struct{}) (T, error) {
 	for {
-		out, err := srw.sr.recvAny()
-
+		out, err := srw.sr.recvAny(done)
 		if err != nil {
 			var t T
+			if err == errReadCanceled {
+				return t, err
+			}
 			if err == io.EOF {
 				if srw.onEOF != nil && !srw.eofDone {
 					srw.eofDone = true
@@ -740,7 +813,7 @@ func (srw *streamReaderWithConvert[T]) close() {
 }
 
 type reader[T any] interface {
-	recv() (T, error)
+	recvUntil(done <-chan struct{}) (T, error)
 	close()
 }
 
@@ -762,8 +835,9 @@ func toStream[T any, Reader reader[T]](r Reader) *stream[T] {
 		}()
 
 		for {
-			out, err := r.recv()
-			if err == io.EOF {
+			// Closing the merge must also wake a bridge waiting for input.
+			out, err := r.recvUntil(ret.closed)
+			if err == io.EOF || err == errReadCanceled {
 				break
 			}
 
@@ -781,10 +855,48 @@ func (srw *streamReaderWithConvert[T]) toStream() *stream[T] {
 	return toStream[T, *streamReaderWithConvert[T]](srw)
 }
 
+const (
+	copyUnread uint32 = iota
+	copyReading
+	copyWaiting
+	copyReady
+)
+
 type cpStreamElement[T any] struct {
-	once sync.Once
-	next *cpStreamElement[T]
-	item streamItem[T]
+	state uint32
+	ready chan struct{}
+	next  *cpStreamElement[T]
+	item  streamItem[T]
+}
+
+// A consumer blocked on another copy's read must be able to stop waiting
+// independently. Most reads are uncontended and never need a channel.
+func (p *parentStreamReader[T]) waitForCopy(elem *cpStreamElement[T], done <-chan struct{}) error {
+	p.waitMu.Lock()
+	if atomic.CompareAndSwapUint32(&elem.state, copyReading, copyWaiting) {
+		elem.ready = make(chan struct{})
+	}
+	ready := elem.ready
+	p.waitMu.Unlock()
+
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-done:
+			return errReadCanceled
+		}
+	}
+	return nil
+}
+
+func (p *parentStreamReader[T]) publish(elem *cpStreamElement[T]) {
+	if atomic.CompareAndSwapUint32(&elem.state, copyReading, copyReady) {
+		return
+	}
+	p.waitMu.Lock()
+	close(elem.ready)
+	atomic.StoreUint32(&elem.state, copyReady)
+	p.waitMu.Unlock()
 }
 
 // copyStreamReaders creates multiple independent StreamReaders from a single StreamReader.
@@ -821,6 +933,8 @@ func copyStreamReaders[T any](sr *StreamReader[T], n int) []*StreamReader[T] {
 }
 
 type parentStreamReader[T any] struct {
+	waitMu sync.Mutex // protects waiter creation and notification
+
 	// sr is the original StreamReader.
 	sr *StreamReader[T]
 
@@ -832,27 +946,46 @@ type parentStreamReader[T any] struct {
 	closedNum uint32
 }
 
+// A failing converter must not publish an uninitialized chunk to the other
+// copies. Keep the original panic for the caller and give peers the failure
+// followed by EOF. The completion flag also handles a nil panic value.
+func (p *parentStreamReader[T]) readCopy(elem *cpStreamElement[T], done <-chan struct{}) (cause any, complete bool) {
+	defer func() {
+		if !complete {
+			cause = recover()
+			elem.item.err = safe.NewPanicErr(cause, debug.Stack())
+			elem.next = &cpStreamElement[T]{state: copyReady, item: streamItem[T]{err: io.EOF}}
+		}
+	}()
+	elem.item.chunk, elem.item.err = p.sr.recvUntil(done)
+	if elem.item.err != io.EOF {
+		elem.next = &cpStreamElement[T]{}
+	}
+	return nil, true
+}
+
 // peek is not safe for concurrent use with the same idx but is safe for different idx.
 // Ensure that each child StreamReader uses a for-loop in a single goroutine.
-func (p *parentStreamReader[T]) peek(idx int) (t T, err error) {
+func (p *parentStreamReader[T]) peek(idx int, done <-chan struct{}) (t T, err error) {
 	elem := p.subStreamList[idx]
 	if elem == nil {
 		// Unexpected call to receive after the child has been closed.
 		return t, ErrRecvAfterClosed
 	}
 
-	// The sync.Once here is used to:
-	// 1. Write the content of this cpStreamElement.
-	// 2. Initialize the 'next' field of this cpStreamElement with an empty cpStreamElement,
-	//    similar to the initialization in copyStreamReaders.
-	elem.once.Do(func() {
-		t, err = p.sr.Recv()
-		elem.item = streamItem[T]{chunk: t, err: err}
-		if err != io.EOF {
-			elem.next = &cpStreamElement[T]{}
+	// Exactly one copy reads the source. Waiting in that read's sync.Once
+	// would prevent a different copy from canceling its own checkpoint.
+	if state := atomic.LoadUint32(&elem.state); state == copyUnread && atomic.CompareAndSwapUint32(&elem.state, copyUnread, copyReading) {
+		defer p.publish(elem)
+		if cause, ok := p.readCopy(elem, done); !ok {
 			p.subStreamList[idx] = elem.next
+			panic(cause)
 		}
-	})
+	} else if state != copyReady {
+		if err = p.waitForCopy(elem, done); err != nil {
+			return t, err
+		}
+	}
 
 	// The element has been set and will not be modified again.
 	// Therefore, children can read this element's content and 'next' pointer concurrently.
@@ -885,8 +1018,20 @@ type childStreamReader[T any] struct {
 	index  int
 }
 
-func (csr *childStreamReader[T]) recv() (T, error) {
-	return csr.parent.peek(csr.index)
+func (csr *childStreamReader[T]) recvUntil(done <-chan struct{}) (T, error) {
+	for {
+		value, err := csr.parent.peek(csr.index, done)
+		if err != errReadCanceled {
+			return value, err
+		}
+		// Another copy may still need this source. A canceled read did
+		// not consume a chunk, so only the canceled consumer should stop.
+		select {
+		case <-done:
+			return value, err
+		default:
+		}
+	}
 }
 
 func (csr *childStreamReader[T]) toStream() *stream[T] {

@@ -16,7 +16,11 @@
 
 package compose
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/cloudwego/eino/internal"
+)
 
 func pregelChannelBuilder(_ []string, _ []string, _ func() any, _ func() streamReader) channel {
 	return &pregelChannel{Values: make(map[string]any)}
@@ -26,6 +30,12 @@ type pregelChannel struct {
 	Values map[string]any
 
 	mergeConfig FanInMergeConfig
+
+	// Only the sources of the current ready input can contribute checkpoint
+	// values. Branches may leave other declared predecessors inactive.
+	mergedFrom []string
+	layout     map[int]internal.StreamLayout
+	toolInfo   *nodeInfo // input shape of a verified retry, only during checkpoint conversion
 }
 
 func (ch *pregelChannel) setMergeConfig(cfg FanInMergeConfig) {
@@ -71,6 +81,8 @@ func (ch *pregelChannel) get(isStream bool, name string, edgeHandler *edgeHandle
 		i++
 	}
 
+	ch.mergedFrom = nil
+	ch.layout = nil
 	if len(values) == 1 {
 		return values[0], true, nil
 	}
@@ -83,6 +95,25 @@ func (ch *pregelChannel) get(isStream bool, name string, edgeHandler *edgeHandle
 	v, err := mergeValues(values, mergeOpts)
 	if err != nil {
 		return nil, false, err
+	}
+	if isStream {
+		ch.mergedFrom = names
+		if !mergeOpts.streamMergeWithSourceEOF {
+			// Most inputs occupy one slot. Only arrays and flattened
+			// readers need a translation back to the original source.
+			for i, value := range values {
+				sr, ok := value.(streamReaderPacker[map[string]any])
+				if !ok {
+					break
+				}
+				if shape := internal.InspectStream(sr.sr); shape.Slots != 1 {
+					if ch.layout == nil {
+						ch.layout = make(map[int]internal.StreamLayout)
+					}
+					ch.layout[i] = shape
+				}
+			}
+		}
 	}
 	return v, true, nil
 }

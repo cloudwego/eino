@@ -20,9 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
+	"runtime/debug"
 
+	"github.com/cloudwego/eino/internal"
 	"github.com/cloudwego/eino/internal/core"
+	"github.com/cloudwego/eino/internal/safe"
 	"github.com/cloudwego/eino/internal/serialization"
 	"github.com/cloudwego/eino/schema"
 )
@@ -322,6 +326,284 @@ func migrateCheckpoint(cp *checkpoint, migrate func(state any) (any, bool, error
 	return anyChanged, nil
 }
 
+// Keep the original merged input for the normal checkpoint path and
+// retain source slots only for a direct tool retry.
+type toolFanIn struct {
+	sources []string
+	layout  map[int]internal.StreamLayout
+	tools   map[string]bool
+
+	completed map[string][]map[string]any
+	canceled  map[string]*toolStreamCheckpointError
+}
+
+func (r *runner) keyedToolFanIn(target string, parents []string) *toolFanIn {
+	if len(parents) < 2 || len(r.preNodeHandlerManager.h[target]) != 0 {
+		return nil
+	}
+	f := &toolFanIn{sources: parents, tools: make(map[string]bool)}
+	keys := make(map[string]bool, len(parents))
+	for _, from := range parents {
+		call := r.chanSubscribeTo[from]
+		if call == nil || call.action == nil || call.action.nodeInfo == nil || len(r.edgeHandlerManager.h[from][target]) != 0 {
+			return nil
+		}
+		key := call.action.nodeInfo.outputKey
+		if key != "" && keys[key] {
+			return nil
+		}
+		keys[key] = true
+		if call.action.meta != nil && call.action.meta.component == ComponentOfToolsNode {
+			// Only retry direct tools with a distinct output key. The
+			// original message cannot reconstruct arbitrary processor inputs.
+			if key == "" || call.postProcessor != nil || (call.preProcessor != nil && call.action.nodeInfo.inputKey != "") {
+				return nil
+			}
+			f.tools[from] = true
+		}
+	}
+	if len(f.tools) == 0 {
+		return nil
+	}
+
+	// An earlier execution of the same tool can reach this merge through
+	// a sibling. Both retries carry the same address, so never attribute
+	// a cancellation to a slot when such a route exists.
+	seen := make(map[string]bool)
+	queue := append([]string(nil), parents...)
+	for len(queue) > 0 {
+		node := queue[0]
+		queue = queue[1:]
+		if seen[node] {
+			continue
+		}
+		seen[node] = true
+		for _, prev := range r.dataPredecessors[node] {
+			if f.tools[prev] {
+				return nil
+			}
+			queue = append(queue, prev)
+		}
+	}
+	return f
+}
+
+// A tool cancellation invalidates that producer's partial output only.
+// Read the original merge to completion so interleaved writers keep making
+// progress and ordinary stream errors still reach the caller.
+func (r *runner) splitCanceledToolInputs(ctx context.Context, cp *checkpoint) error {
+	signal := getGraphCancel(ctx)
+	if signal != nil {
+		// An interrupt may still impose a deadline. Only drain past the
+		// first cancellation after an unbounded pause has been requested.
+		select {
+		case <-signal.done:
+			if timeout, _ := signal.request(); timeout != nil {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+
+	type input struct {
+		*toolFanIn
+		target string
+		ch     *pregelChannel
+		reader checkpointReader
+		replay streamReader
+	}
+	var inputs []*input
+	active := false
+	for target, value := range cp.Inputs {
+		reader, ok := value.(checkpointReader)
+		if !ok {
+			return nil
+		}
+		ch, _ := cp.Channels[target].(*pregelChannel)
+		in := &input{target: target, reader: reader, ch: ch}
+		if _, ok := value.(streamReaderPacker[map[string]any]); ok && ch != nil && len(ch.Values) == 0 {
+			in.toolFanIn = r.keyedToolFanIn(target, ch.mergedFrom)
+			if in.toolFanIn != nil {
+				in.layout = ch.layout
+				active = true
+			}
+		}
+		inputs = append(inputs, in)
+	}
+	if !active {
+		return nil
+	}
+
+	// An unkeyed task can share a writer with a tool fan-in. Start every
+	// pending read before waiting, then run converters on the caller.
+	graph := GetCurrentAddress(ctx)
+	collect, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan error, len(inputs))
+	for _, in := range inputs {
+		go func(in *input) {
+			var err error
+			in.replay, err = in.reader.collectCheckpoint(collect, graph, cp, in.toolFanIn)
+			results <- err
+		}(in)
+	}
+	var first error
+	for range inputs {
+		if err := <-results; err != nil && first == nil {
+			first = err
+			cancel()
+		}
+	}
+	if first != nil {
+		return first
+	}
+	for _, in := range inputs {
+		if in.toolFanIn == nil || len(in.canceled) == 0 {
+			cp.Inputs[in.target] = in.replay
+			continue
+		}
+		delete(cp.Inputs, in.target)
+		for name, chunks := range in.completed {
+			in.ch.Values[name] = packStreamReader(schema.StreamReaderFromArray(chunks))
+		}
+		for name, retry := range in.canceled {
+			if ch, ok := cp.Channels[name].(*pregelChannel); ok {
+				ch.toolInfo = r.chanSubscribeTo[name].action.nodeInfo
+			}
+			in.ch.Values[name] = toolRetryStream[map[string]any](retry)
+		}
+	}
+	return nil
+}
+
+type checkpointReader interface {
+	collectCheckpoint(context.Context, Address, *checkpoint, *toolFanIn) (streamReader, error)
+}
+
+func (p streamReaderPacker[T]) collectCheckpoint(ctx context.Context, graph Address, cp *checkpoint, f *toolFanIn) (replay streamReader, readErr error) {
+	defer func() {
+		if v := recover(); v != nil {
+			readErr = safe.NewPanicErr(v, debug.Stack())
+		}
+	}()
+	defer p.close()
+
+	if f != nil {
+		f.completed = make(map[string][]map[string]any)
+		f.canceled = make(map[string]*toolStreamCheckpointError)
+	}
+	var first *toolStreamCheckpointError
+	var chunks []T
+	for {
+		v, err := internal.ReadStream(p.sr, ctx.Done())
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil {
+			c, _ := v.(T)
+			if first == nil {
+				chunks = append(chunks, c)
+			}
+			if f != nil {
+				from := f.source(internal.InspectStream(p.sr).Selected)
+				chunk, _ := v.(map[string]any)
+				if f.canceled[from] == nil {
+					f.completed[from] = append(f.completed[from], chunk)
+				}
+			}
+			continue
+		}
+		if err == io.EOF {
+			break
+		}
+		if _, ok := schema.GetSourceName(err); ok {
+			continue
+		}
+		var retry *toolStreamCheckpointError
+		if errors.As(err, &retry) {
+			if f == nil {
+				return toolRetryStream[T](retry), nil
+			}
+			if first == nil {
+				first = retry
+			}
+			// A forwarded retry has no direct slot. Replay the first
+			// cancellation the normal converter would have encountered.
+			if !f.owns(graph, retry) || f.source(internal.InspectStream(p.sr).Selected) != retry.nodeKey {
+				f.canceled = nil
+				return toolRetryStream[T](first), nil
+			}
+			// The merged value will be replaced. Release partial output
+			// from the canceled tool, preserving only completed peers.
+			chunks = nil
+			delete(f.completed, retry.nodeKey)
+			f.canceled[retry.nodeKey] = retry
+			continue
+		}
+		if checkpointContainsInterrupt(cp, err) {
+			break
+		}
+		return nil, newStreamReadError(err)
+	}
+	if f != nil && len(f.canceled) > 0 {
+		return nil, nil
+	}
+	return packStreamReader(schema.StreamReaderFromArray(chunks)), nil
+}
+
+// Nested graphs can reuse a tool node's key. Only a direct child of this
+// graph can cancel one of its input slots.
+func (f *toolFanIn) owns(graph Address, retry *toolStreamCheckpointError) bool {
+	addr := retry.signal.Address
+	return f.tools[retry.nodeKey] && len(addr) == len(graph)+1 && addr[:len(graph)].Equals(graph) &&
+		addr[len(graph)] == (AddressSegment{Type: AddressSegmentNode, ID: retry.nodeKey})
+}
+
+// An unnamed merge flattens live sources and appends one shared array
+// stream. The reader slot identifies a live source. Array chunks retain
+// their original order inside the last slot.
+func (f *toolFanIn) source(index int) string {
+	if index < 0 {
+		return ""
+	}
+	if len(f.layout) == 0 {
+		if index >= len(f.sources) {
+			return ""
+		}
+		return f.sources[index]
+	}
+	for i, name := range f.sources {
+		slots := 1
+		if shape, ok := f.layout[i]; ok {
+			slots = shape.Slots
+		}
+		if index < slots {
+			return name
+		}
+		index -= slots
+	}
+	for i, name := range f.sources {
+		shape := f.layout[i]
+		if shape.Buffered > 0 {
+			shape.Buffered--
+			f.layout[i] = shape
+			return name
+		}
+	}
+	return ""
+}
+
+// Replay the terminal error through the usual stream converter so rerun
+// inputs, addresses and interrupt state are recorded in one place.
+func toolRetryStream[T any](retry *toolStreamCheckpointError) streamReader {
+	reader, writer := schema.Pipe[T](1)
+	var zero T
+	writer.Send(zero, retry)
+	writer.Close()
+	return packStreamReader(reader)
+}
+
 // convertCheckPoint if value in checkpoint is streamReader, convert it to non-stream
 func (c *checkPointer) convertCheckPoint(
 	cp *checkpoint,
@@ -356,7 +638,11 @@ func (c *checkPointer) convertCheckPoint(
 		return err
 	}
 	for nodeKey, input := range toolRerunInputs {
-		cp.Inputs[nodeKey] = input
+		if ch, ok := cp.Channels[nodeKey].(*pregelChannel); ok && ch.toolInfo != nil && ch.toolInfo.inputKey != "" {
+			cp.Inputs[nodeKey] = map[string]any{ch.toolInfo.inputKey: input}
+		} else {
+			cp.Inputs[nodeKey] = input
+		}
 	}
 
 	return nil

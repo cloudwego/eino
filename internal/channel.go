@@ -92,3 +92,17 @@ func (ch *UnboundedChan[T]) Close() {
 		ch.notEmpty.Broadcast()
 	}
 }
+
+// ReadStream is installed by schema to let checkpoint collectors stop a
+// blocking stream read without exposing another public reader method.
+var ReadStream func(reader any, done <-chan struct{}) (any, error)
+
+// StreamLayout describes how one input participates in an unnamed merge.
+// Live streams retain separate slots; arrays contribute to the last slot.
+type StreamLayout struct {
+	Slots    int
+	Buffered int
+	Selected int
+}
+
+var InspectStream func(reader any) StreamLayout
