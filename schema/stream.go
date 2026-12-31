@@ -338,8 +338,22 @@ func (sr *StreamReader[T]) SetAutomaticClose() {
 var errReadCanceled = errors.New("checkpoint read canceled")
 
 func init() {
+	internal.InspectStream = func(reader any) internal.StreamLayout {
+		return reader.(interface{ streamLayout() internal.StreamLayout }).streamLayout()
+	}
 	internal.ReadStream = func(reader any, done <-chan struct{}) (any, error) {
 		return reader.(iStreamReader).recvAny(done)
+	}
+}
+
+func (sr *StreamReader[T]) streamLayout() internal.StreamLayout {
+	switch sr.typ {
+	case readerTypeArray:
+		return internal.StreamLayout{Buffered: len(sr.ar.arr) - sr.ar.index, Selected: -1}
+	case readerTypeMultiStream:
+		return internal.StreamLayout{Slots: len(sr.msr.nonClosed), Selected: sr.msr.selected}
+	default:
+		return internal.StreamLayout{Slots: 1, Selected: -1}
 	}
 }
 
@@ -541,6 +555,7 @@ type multiStreamReader[T any] struct {
 	itemsCases []reflect.SelectCase
 
 	nonClosed []int
+	selected  int // Last slot read by a checkpoint collector.
 
 	sourceReaderNames []string
 }
@@ -594,6 +609,7 @@ func (msr *multiStreamReader[T]) recvUntil(done <-chan struct{}) (T, error) {
 					return zero, errReadCanceled
 				}
 				chosen = msr.nonClosed[chosen]
+				msr.selected = chosen
 			}
 			if ok {
 				item := recv.Interface().(streamItem[T])
