@@ -113,8 +113,14 @@ func (p *preBranchHandlerManager) handle(nodeKey string, idx int, value any, isS
 }
 
 type channelManager struct {
-	isStream bool
-	channels map[string]channel
+	isStream        bool
+	selective       bool
+	atLimit         bool
+	interruptBefore []string
+	interruptAfter  bool
+	retries         map[string][]pregelDelivery
+	retried         bool
+	channels        map[string]channel
 
 	successors          map[string][]string
 	dataPredecessors    map[string]map[string]struct{}
@@ -156,6 +162,10 @@ func (c *channelManager) updateValues(_ context.Context, values map[string] /*to
 			}
 		}
 
+		if c.selective && toChannel.(*pregelChannel).Order != nil {
+			c.reportPregelValues(toChannel.(*pregelChannel), nFromMap)
+			continue
+		}
 		err := toChannel.reportValues(nFromMap)
 		if err != nil {
 			return fmt.Errorf("update target channel[%s] fail: %w", target, err)
@@ -186,19 +196,34 @@ func (c *channelManager) updateDependencies(_ context.Context, dependenciesMap m
 	return nil
 }
 
+func (c *channelManager) readReadyChannel(target string, result map[string]any) error {
+	if c.selective {
+		if err := c.advancePosition(target); err != nil {
+			return err
+		}
+	}
+	v, ready, err := c.channels[target].get(c.isStream, target, c.edgeHandlerManager)
+	if err != nil {
+		return fmt.Errorf("get value from ready channel[%s] fail: %w", target, err)
+	}
+	if ready {
+		v, err = c.preNodeHandlerManager.handle(target, v, c.isStream)
+		if err != nil {
+			return err
+		}
+		result[target] = v
+	}
+	return nil
+}
+
 func (c *channelManager) getFromReadyChannels(_ context.Context) (map[string]any, error) {
 	result := make(map[string]any)
-	for target, ch := range c.channels {
-		v, ready, err := ch.get(c.isStream, target, c.edgeHandlerManager)
-		if err != nil {
-			return nil, fmt.Errorf("get value from ready channel[%s] fail: %w", target, err)
-		}
-		if ready {
-			v, err = c.preNodeHandlerManager.handle(target, v, c.isStream)
-			if err != nil {
-				return nil, err
-			}
-			result[target] = v
+	if c.selective && c.isStream {
+		return c.readyPregelStreams(result)
+	}
+	for target := range c.channels {
+		if err := c.readReadyChannel(target, result); err != nil {
+			return nil, err
 		}
 	}
 	return result, nil
@@ -217,9 +242,26 @@ func (c *channelManager) updateAndGet(ctx context.Context, values map[string]map
 }
 
 func (c *channelManager) reportBranch(from string, skippedNodes []string) error {
+	if len(skippedNodes) == 0 {
+		return nil
+	}
+	var positions map[string]int
+	if c.selective {
+		positions = map[string]int{from: c.position(from)}
+	}
+	skip := func(parent, child string) bool {
+		if !c.selective {
+			return c.channels[child].reportSkip([]string{parent})
+		}
+		n, skipped := c.skipAt(parent, child, positions[parent])
+		if skipped {
+			positions[child] = n
+		}
+		return skipped
+	}
 	var nKeys []string
 	for _, node := range skippedNodes {
-		skipped := c.channels[node].reportSkip([]string{from})
+		skipped := skip(from, node)
 		if skipped {
 			nKeys = append(nKeys, node)
 		}
@@ -235,7 +277,7 @@ func (c *channelManager) reportBranch(from string, skippedNodes []string) error 
 			return fmt.Errorf("unknown node: %s", key)
 		}
 		for _, successor := range c.successors[key] {
-			skipped := c.channels[successor].reportSkip([]string{key})
+			skipped := skip(key, successor)
 			if skipped {
 				nKeys = appendIfNotExist(nKeys, successor)
 			}

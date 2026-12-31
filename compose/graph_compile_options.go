@@ -17,9 +17,10 @@
 package compose
 
 type graphCompileOptions struct {
-	maxRunSteps     int
-	graphName       string
-	nodeTriggerMode NodeTriggerMode // default to AnyPredecessor (pregel)
+	maxRunSteps         int
+	graphName           string
+	nodeTriggerMode     NodeTriggerMode // default to AnyPredecessor (pregel)
+	allPredecessorNodes map[string]bool
 
 	callbacks []GraphCompileCallback
 
@@ -97,6 +98,46 @@ func WithEagerExecutionDisabled() GraphCompileOption {
 func WithNodeTriggerMode(triggerMode NodeTriggerMode) GraphCompileOption {
 	return func(o *graphCompileOptions) {
 		o.nodeTriggerMode = triggerMode
+	}
+}
+
+// WithAllPredecessorNodes makes the named Graph nodes (including END) wait
+// for all their predecessors. Other nodes keep the graph's trigger mode.
+// For example, g.Compile(ctx, WithAllPredecessorNodes("join")) lets paths
+// of different lengths converge at "join" in an AnyPredecessor graph.
+//
+// Each batch consumes one value or branch skip per predecessor, preserving
+// the order of branch decisions even when a skip overtakes a slow path.
+// Skipped paths contribute no values. If all paths are skipped, the node
+// is skipped for that batch. In a cycle, every predecessor must be able to
+// report before the node can run.
+//
+// In stream mode, producers must be able to feed paths that collect their
+// inputs without waiting for the join to read another pending stream.
+//
+// An ordinary node on the way to a join runs once per step. Separate arrivals
+// from paths that can each run only once produce separate outputs. If the
+// node receives different batches in one step or splits a repeatable input
+// across steps, the graph returns an error. Include that node in
+// WithAllPredecessorNodes to keep its batches separate.
+//
+// A checkpoint can retry a canceled tool stream delivered directly or
+// through passthroughs whose single source can still be verified. Checkpointing
+// fails for ambiguous paths or multiple canceled calls to the same tool node.
+// A before-node breakpoint fires once for a held batch. If the replacement
+// stream also fails, the reader receives that error and the previous checkpoint
+// can be resumed again. An after-tool breakpoint runs on each retry.
+//
+// This option is redundant in an AllPredecessor graph and is not supported
+// by Chain or Workflow.
+func WithAllPredecessorNodes(keys ...string) GraphCompileOption {
+	return func(o *graphCompileOptions) {
+		if o.allPredecessorNodes == nil {
+			o.allPredecessorNodes = make(map[string]bool)
+		}
+		for _, key := range keys {
+			o.allPredecessorNodes[key] = true
+		}
 	}
 }
 

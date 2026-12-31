@@ -680,8 +680,15 @@ func (g *graph) compile(ctx context.Context, opt *graphCompileOptions) (*composa
 	runType := runTypePregel
 	cb := pregelChannelBuilder
 	if isChain(g.cmp) || isWorkflow(g.cmp) {
-		if opt != nil && opt.nodeTriggerMode != "" {
+		if opt != nil && (opt.nodeTriggerMode != "" || len(opt.allPredecessorNodes) != 0) {
 			return nil, errors.New(fmt.Sprintf("%s doesn't support node trigger mode option", g.cmp))
+		}
+	}
+	if opt != nil {
+		for key := range opt.allPredecessorNodes {
+			if _, ok := g.nodes[key]; !ok && key != END {
+				return nil, fmt.Errorf("unknown node %q in WithAllPredecessorNodes", key)
+			}
 		}
 	}
 	if (opt != nil && opt.nodeTriggerMode == AllPredecessor) || isWorkflow(g.cmp) {
@@ -871,6 +878,7 @@ func (g *graph) compile(ctx context.Context, opt *graphCompileOptions) (*composa
 		inputPairs[END] = r.outputStreamConvertPair
 		outputPairs[START] = r.inputStreamConvertPair
 		r.checkPointer = newCheckPointer(inputPairs, outputPairs, opt.checkPointStore, opt.serializer)
+		r.checkPointer.edges = r.edgeHandlerManager
 
 		r.interruptBeforeNodes = opt.interruptBeforeNodes
 		r.interruptAfterNodes = opt.interruptAfterNodes

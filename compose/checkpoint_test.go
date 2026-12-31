@@ -2114,19 +2114,19 @@ func TestCheckpointStreamConversionIgnoresOnlyRecordedInterrupt(t *testing.T) {
 	}
 
 	cp, pointer := newCheckpoint(recordedErr)
-	require.NoError(t, pointer.convertCheckPoint(cp, true, recordedSignal))
+	require.NoError(t, pointer.convertCheckPoint(context.Background(), cp, true, recordedSignal))
 	assert.Equal(t, "partial", cp.Inputs["node"])
 
 	cp, pointer = newCheckpoint(&subGraphInterruptError{signal: recordedSignal})
-	require.NoError(t, pointer.convertCheckPoint(cp, true, recordedSignal))
+	require.NoError(t, pointer.convertCheckPoint(context.Background(), cp, true, recordedSignal))
 	assert.Equal(t, "partial", cp.Inputs["node"])
 
 	cp, pointer = newCheckpoint(core.ErrStreamCanceled)
-	err := pointer.convertCheckPoint(cp, true, recordedSignal)
+	err := pointer.convertCheckPoint(context.Background(), cp, true, recordedSignal)
 	require.ErrorContains(t, err, core.ErrStreamCanceled.Error())
 
 	cp, pointer = newCheckpoint(errors.New("ordinary stream failure"))
-	err = pointer.convertCheckPoint(cp, true, recordedSignal)
+	err = pointer.convertCheckPoint(context.Background(), cp, true, recordedSignal)
 	require.ErrorContains(t, err, "ordinary stream failure")
 }
 
@@ -2150,7 +2150,7 @@ func TestAttack_CheckpointStreamConversionRejectsUnrecordedInterrupt(t *testing.
 		"node": defaultStreamConvertPair[string](),
 	}, nil, nil, nil)
 
-	err := pointer.convertCheckPoint(cp, true, recordedSignal)
+	err := pointer.convertCheckPoint(context.Background(), cp, true, recordedSignal)
 	require.Error(t, err)
 	_, isInterrupt := IsInterruptRerunError(err)
 	assert.True(t, isInterrupt)
@@ -2167,7 +2167,7 @@ func TestAttack_CheckpointStreamConversionRejectsUnrecordedStreamCancellation(t 
 		"node": defaultStreamConvertPair[string](),
 	}, nil, nil, nil)
 
-	err := pointer.convertCheckPoint(cp, true, nil)
+	err := pointer.convertCheckPoint(context.Background(), cp, true, nil)
 	require.ErrorContains(t, err, core.ErrStreamCanceled.Error())
 }
 
@@ -2220,7 +2220,7 @@ func TestCheckpointToolStreamCancellationRerunsProducerOnce(t *testing.T) {
 	}
 	pointer := newCheckPointer(inputPairs, nil, nil, nil)
 
-	require.NoError(t, pointer.convertCheckPoint(cp, true, rootSignal))
+	require.NoError(t, pointer.convertCheckPoint(context.Background(), cp, true, rootSignal))
 	assert.Equal(t, []string{"tools"}, cp.RerunNodes)
 	assert.Equal(t, map[string]any{"tools": input}, cp.Inputs)
 	require.Len(t, rootSignal.Subs, 1)

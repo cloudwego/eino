@@ -208,6 +208,7 @@ func newCheckPointer(
 }
 
 type checkPointer struct {
+	edges      *edgeHandlerManager
 	sc         *streamConverter
 	store      CheckPointStore
 	serializer Serializer
@@ -324,14 +325,25 @@ func migrateCheckpoint(cp *checkpoint, migrate func(state any) (any, bool, error
 
 // convertCheckPoint if value in checkpoint is streamReader, convert it to non-stream
 func (c *checkPointer) convertCheckPoint(
+	ctx context.Context,
 	cp *checkpoint,
 	isStream bool,
 	interrupt *core.InterruptSignal,
 ) (err error) {
+	defer func() {
+		if isStream && err != nil {
+			closeStreamValues(cp.Inputs)
+		}
+	}()
 	toolRerunInputs := make(map[string]*schema.Message)
+	var selective bool
+	var canceled []pregelCancellation
 	handleStreamError := func(key string, err error) streamErrorAction {
 		toolStreamErr := &toolStreamCheckpointError{}
 		if errors.As(err, &toolStreamErr) {
+			if selective {
+				canceled = append(canceled, pregelCancellation{key, toolStreamErr})
+			}
 			applyToolStreamCheckpoint(cp, key, interrupt, toolStreamErr)
 			if toolStreamErr.nodeKey != "" && toolStreamErr.input != nil {
 				toolRerunInputs[toolStreamErr.nodeKey] = toolStreamErr.input
@@ -342,21 +354,50 @@ func (c *checkPointer) convertCheckPoint(
 		// stream may surface it again while being materialized.
 		return streamErrorAction{ignore: checkpointContainsInterrupt(cp, err)}
 	}
-	for _, ch := range cp.Channels {
-		err = ch.convertValues(func(m map[string]any) error {
-			return c.sc.convertOutputs(isStream, m, handleStreamError)
-		})
-		if err != nil {
+	convertOutputs := func(m map[string]any) error {
+		return c.sc.convertOutputs(isStream, m, handleStreamError)
+	}
+	var pending []pregelInput
+	for target, ch := range cp.Channels {
+		if p, ok := ch.(*pregelChannel); isStream && ok && (p.selective || p.Order != nil) {
+			selective = true
+			pending = p.pendingInputs(pending, target, c.edges)
+			continue
+		}
+		if err = ch.convertValues(convertOutputs); err != nil {
 			return err
 		}
 	}
-
-	err = c.sc.convertInputs(isStream, cp.Inputs, handleStreamError)
+	if selective {
+		for key := range cp.Inputs {
+			pending = append(pending, pregelInput{from: key, values: cp.Inputs})
+		}
+		err = c.sc.convertPregelStreams(ctx, pending, handleStreamError)
+	} else {
+		err = c.sc.convertInputs(isStream, cp.Inputs, handleStreamError)
+	}
 	if err != nil {
 		return err
 	}
+	if len(canceled) != 0 {
+		if err = cp.bindToolRetries(GetCurrentAddress(ctx), canceled); err != nil {
+			return err
+		}
+	}
 	for nodeKey, input := range toolRerunInputs {
-		cp.Inputs[nodeKey] = input
+		if ch, ok := cp.Channels[nodeKey].(*pregelChannel); ok && ch.toolInfo != nil && ch.toolInfo.inputKey != "" {
+			cp.Inputs[nodeKey] = map[string]any{ch.toolInfo.inputKey: input}
+			// The tool saved its input after the pre-handler. A keyed
+			// retry only has that message, not the original sibling fields.
+			if ch.toolInfo.preProcessor != nil {
+				if cp.SkipPreHandler == nil {
+					cp.SkipPreHandler = make(map[string]bool)
+				}
+				cp.SkipPreHandler[nodeKey] = true
+			}
+		} else {
+			cp.Inputs[nodeKey] = input
+		}
 	}
 
 	return nil
@@ -518,6 +559,8 @@ func convert(
 			return action.ignore
 		})
 		if err != nil {
+			// Concatenation consumes and closes the reader even on error.
+			delete(values, key)
 			return err
 		}
 		if action.dropValue {
