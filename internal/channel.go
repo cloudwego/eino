@@ -92,3 +92,7 @@ func (ch *UnboundedChan[T]) Close() {
 		ch.notEmpty.Broadcast()
 	}
 }
+
+// ReadStream is installed by schema to let checkpoint collectors stop a
+// blocking stream read without exposing another public reader method.
+var ReadStream func(reader any, done <-chan struct{}) (any, error)

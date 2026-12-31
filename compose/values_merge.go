@@ -46,37 +46,57 @@ func mergeValues(vs []any, opts *mergeOptions) (any, error) {
 
 	// merge StreamReaders
 	if s, ok := vs[0].(streamReader); ok {
-		t := s.getChunkType()
-		if internal.GetMergeFunc(t) == nil {
-			return nil, fmt.Errorf("(mergeValues | stream type)"+
-				" unsupported chunk type: %v", t)
+		merge, err := prepareStreamMerge(s, vs, opts)
+		if err != nil {
+			return nil, err
 		}
-
-		ss := make([]streamReader, len(vs)-1)
-		for i := 0; i < len(ss); i++ {
-			sri, ok_ := vs[i+1].(streamReader)
-			if !ok_ {
-				return nil, fmt.Errorf("(mergeStream) unexpected type. "+
-					"expect: %v, got: %v", t0, reflect.TypeOf(vs[i]))
-			}
-
-			if st := sri.getChunkType(); st != t {
-				return nil, fmt.Errorf("(mergeStream) chunk type mismatch. "+
-					"expect: %v, got: %v", t, st)
-			}
-
-			ss[i] = sri
-		}
-
-		if opts != nil && opts.streamMergeWithSourceEOF {
-			ms := s.mergeWithNames(ss, opts.names)
-			return ms, nil
-		}
-
-		ms := s.merge(ss)
-
-		return ms, nil
+		return merge.open(), nil
 	}
 
 	return nil, fmt.Errorf("(mergeValues) unsupported type: %v", t0)
+}
+
+type streamMerge struct {
+	first streamReader
+	rest  []streamReader
+	opts  *mergeOptions
+}
+
+func prepareStreamMerge(s streamReader, vs []any, opts *mergeOptions) (streamMerge, error) {
+	if len(vs) == 1 {
+		return streamMerge{first: s}, nil
+	}
+	t := s.getChunkType()
+	if internal.GetMergeFunc(t) == nil {
+		return streamMerge{}, fmt.Errorf("(mergeValues | stream type)"+
+			" unsupported chunk type: %v", t)
+	}
+
+	ss := make([]streamReader, len(vs)-1)
+	for i := 0; i < len(ss); i++ {
+		sri, ok_ := vs[i+1].(streamReader)
+		if !ok_ {
+			return streamMerge{}, fmt.Errorf("(mergeStream) unexpected type. "+
+				"expect: %v, got: %v", reflect.TypeOf(s), reflect.TypeOf(vs[i]))
+		}
+
+		if st := sri.getChunkType(); st != t {
+			return streamMerge{}, fmt.Errorf("(mergeStream) chunk type mismatch. "+
+				"expect: %v, got: %v", t, st)
+		}
+
+		ss[i] = sri
+	}
+
+	return streamMerge{first: s, rest: ss, opts: opts}, nil
+}
+
+func (m streamMerge) open() streamReader {
+	if len(m.rest) == 0 {
+		return m.first
+	}
+	if m.opts != nil && m.opts.streamMergeWithSourceEOF {
+		return m.first.mergeWithNames(m.rest, m.opts.names)
+	}
+	return m.first.merge(m.rest)
 }

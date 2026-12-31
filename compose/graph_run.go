@@ -129,6 +129,9 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 
 	// Initialize channel and task managers.
 	cm := r.initChannelManager(isStream)
+	if isStream && cm.selective {
+		defer cm.closePendingStreams()
+	}
 	tm := r.initTaskManager(runWrapper, getGraphCancel(ctx), opts...)
 	maxSteps := r.options.maxRunSteps
 
@@ -253,10 +256,12 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 		select {
 		case <-ctx.Done():
 			_, _ = tm.waitAll()
+			cm.closeUnsubmitted(nextTasks)
 			return nil, newGraphRunError(fmt.Errorf("context has been canceled: %w", ctx.Err()))
 		default:
 		}
 		if !r.dag && step >= maxSteps {
+			cm.closeUnsubmitted(nextTasks)
 			return nil, newGraphRunError(ErrExceedMaxSteps)
 		}
 
@@ -316,6 +321,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 		}
 		lastCompletedTask = completedTasks
 
+		cm.prepareNextStep(ctx, step+1 >= maxSteps, tempInfo.interruptAfterNodes)
 		var isEnd bool
 		nextTasks, result, isEnd, err = r.calculateNextTasks(ctx, completedTasks, isStream, cm, optMap)
 		if err != nil {
@@ -325,7 +331,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 			return result, nil
 		}
 
-		tempInfo.interruptBeforeNodes = getHitKey(nextTasks, r.interruptBeforeNodes)
+		tempInfo.interruptBeforeNodes = cm.beforeNextStep(nextTasks)
 
 		if len(tempInfo.interruptBeforeNodes) > 0 || len(tempInfo.interruptAfterNodes) > 0 {
 			var newCompletedTasks []*task
@@ -354,16 +360,18 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 			}
 
 			var newNextTasks []*task
-			newNextTasks, result, isEnd, err = r.calculateNextTasks(ctx, newCompletedTasks, isStream, cm, optMap)
-			if err != nil {
-				return nil, newGraphRunError(fmt.Errorf("failed to calculate next tasks: %w", err))
+			// Only eager execution can complete additional tasks here. Reading
+			// channels twice would consume the next batch of a waiting join.
+			if !cm.selective || len(newCompletedTasks) > 0 {
+				newNextTasks, result, isEnd, err = r.calculateNextTasks(ctx, newCompletedTasks, isStream, cm, optMap)
+				if err != nil {
+					return nil, newGraphRunError(fmt.Errorf("failed to calculate next tasks: %w", err))
+				}
+				if isEnd {
+					return result, nil
+				}
+				tempInfo.interruptBeforeNodes = append(tempInfo.interruptBeforeNodes, getHitKey(newNextTasks, r.interruptBeforeNodes)...)
 			}
-
-			if isEnd {
-				return result, nil
-			}
-
-			tempInfo.interruptBeforeNodes = append(tempInfo.interruptBeforeNodes, getHitKey(newNextTasks, r.interruptBeforeNodes)...)
 
 			// simple interrupt
 			return nil, r.handleInterrupt(
@@ -416,6 +424,11 @@ func (r *runner) restoreCheckPointState(
 	err = cm.loadChannels(cp.Channels)
 	if err != nil {
 		return ctx, newGraphRunError(err)
+	}
+	if cm.selective {
+		if err = cm.restorePregel(cp.Inputs); err != nil {
+			return ctx, newGraphRunError(err)
+		}
 	}
 	if sm != nil && cp.State != nil {
 		err = sm(ctx, path, cp.State)
@@ -605,9 +618,12 @@ func (r *runner) handleInterrupt(
 	cp.InterruptID2Addr, cp.InterruptID2State = core.SignalToPersistenceMaps(is)
 
 	for _, t := range nextTasks {
+		if ch, ok := channels[t.nodeKey].(*pregelChannel); ok && ch.Held {
+			continue
+		}
 		cp.Inputs[t.nodeKey] = t.input
 	}
-	err = r.checkPointer.convertCheckPoint(cp, isStream, is)
+	err = r.checkPointer.convertCheckPoint(ctx, cp, isStream, is)
 	if err != nil {
 		return fmt.Errorf("failed to convert checkpoint: %w", err)
 	}
@@ -764,7 +780,7 @@ func (r *runner) handleInterruptWithSubGraphAndRerunNodes(
 	if err = r.validateCheckpointIntegrity(cp); err != nil {
 		return fmt.Errorf("invalid checkpoint: %w", err)
 	}
-	err = r.checkPointer.convertCheckPoint(cp, isStream, is)
+	err = r.checkPointer.convertCheckPoint(ctx, cp, isStream, is)
 	if err != nil {
 		return fmt.Errorf("failed to convert checkpoint: %w", err)
 	}
@@ -950,6 +966,9 @@ func (r *runner) resolveCompletedTasks(ctx context.Context, completedTasks []*ta
 	writeChannelValues := make(map[string]map[string]any)
 	newDependencies := make(map[string][]string)
 	for _, t := range completedTasks {
+		if cm.deliverRetry(t) {
+			continue
+		}
 		for _, key := range t.call.controls {
 			newDependencies[key] = append(newDependencies[key], t.nodeKey)
 		}
@@ -1040,6 +1059,13 @@ func (r *runner) calculateBranch(ctx context.Context, curNodeKey string, startCh
 			delete(skippedNodes, selected)
 		}
 	}
+	if cm.selective {
+		// A direct edge still supplies this predecessor's value, even if a
+		// branch from the same node did not select that destination.
+		for _, selected := range startChan.controls {
+			delete(skippedNodes, selected)
+		}
+	}
 	for skipped := range skippedNodes {
 		skippedNodeList = append(skippedNodeList, skipped)
 	}
@@ -1094,6 +1120,7 @@ func (r *runner) initChannelManager(isStream bool) *channelManager {
 		}
 	}
 
+	selective := !r.dag && len(r.options.allPredecessorNodes) > 0 && r.configureJoins(chs, controlPredecessors)
 	for k, v := range chs {
 		if cfg, ok := r.mergeConfigs[k]; ok {
 			v.setMergeConfig(cfg)
@@ -1102,6 +1129,8 @@ func (r *runner) initChannelManager(isStream bool) *channelManager {
 
 	return &channelManager{
 		isStream:            isStream,
+		selective:           selective,
+		interruptBefore:     r.interruptBeforeNodes,
 		channels:            chs,
 		successors:          r.successors,
 		dataPredecessors:    dataPredecessors,
